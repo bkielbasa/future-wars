@@ -15,6 +15,19 @@ Download the file for your system from the
 - **macOS**: unpack the .zip and open Future Wars. The app is not notarised, so the first
   time, right-click it and choose Open (or allow it under System Settings, Privacy & Security).
 
+## Playing over a network
+
+Two people can play each other, one on each computer, both running the same version.
+
+1. One player chooses **Host a network game**, picks a map and presses Host game.
+   The game shows the address to give to the other player.
+2. The other chooses **Join a network game**, types that address and connects.
+   The match starts at once; the host plays blue, the guest red.
+
+On a home network this works as it is. Over the internet the host has to forward
+TCP port 7777 on their router to their computer and give the guest their public
+address. Saving, pausing and changing speed are for single-player games only.
+
 ## Build from source
 
     cargo run --release

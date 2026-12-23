@@ -29,6 +29,18 @@ pub enum Order {
     Unload(Vec2),
 }
 
+/// Everything a player can tell their side to do. Single-player input, and
+/// both ends of a network game, go through World::execute with these.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Command {
+    Order { ids: Vec<u32>, order: Order, queue: bool },
+    Stop { ids: Vec<u32> },
+    Enqueue { factory: u32, kind: Kind },
+    Dequeue { factory: u32, kind: Kind },
+    Rally { factory: u32, at: Vec2 },
+    Lance { id: u32, target: Vec2 },
+}
+
 #[derive(Clone, Debug)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Entity {
@@ -408,6 +420,77 @@ impl World {
         let id = e.id;
         self.add(e);
         Some(id)
+    }
+
+    /// Carries out a player's command, touching only what that team owns.
+    /// Commands may come from the other end of a network game, so nothing in
+    /// them is trusted: foreign ids are dropped and nonsense positions refused.
+    pub fn execute(&mut self, team: usize, cmd: &Command) -> bool {
+        let owned = |w: &World, id: u32| w.entity(id).is_some_and(|e| e.team == team);
+        let mine = |w: &World, ids: &[u32]| ids.iter().copied().filter(|id| owned(w, *id)).collect::<Vec<u32>>();
+        match cmd {
+            Command::Order { ids, order, queue } => {
+                let order = match *order {
+                    Order::Build { kind, tx, ty, .. } => Order::Build { kind, tx, ty, id: None },
+                    o => o,
+                };
+                let sound = match order {
+                    Order::Move(p) | Order::AttackMove(p) | Order::Unload(p) => p.is_finite(),
+                    Order::Patrol { from, to } => from.is_finite() && to.is_finite(),
+                    _ => true,
+                };
+                let ids = mine(self, ids);
+                if !sound || ids.is_empty() {
+                    return false;
+                }
+                self.command(&ids, order, *queue);
+                true
+            }
+            Command::Stop { ids } => {
+                let ids = mine(self, ids);
+                self.stop(&ids);
+                !ids.is_empty()
+            }
+            Command::Enqueue { factory, kind } if owned(self, *factory) => {
+                self.enqueue(*factory, *kind);
+                true
+            }
+            Command::Dequeue { factory, kind } if owned(self, *factory) => {
+                self.dequeue(*factory, *kind);
+                true
+            }
+            Command::Rally { factory, at } if owned(self, *factory) && at.is_finite() => {
+                self.set_rally(*factory, *at);
+                true
+            }
+            Command::Lance { id, target } if owned(self, *id) && target.is_finite() => self.fire_lance(*id, *target),
+            _ => false,
+        }
+    }
+
+    /// Whether a world read from a file or from the network is safe to run:
+    /// the right size, and nobody on a team that does not exist.
+    pub fn sane(&self) -> bool {
+        let m = &self.map;
+        let tiles = (MAP_SIZE * MAP_SIZE) as usize;
+        let on_a_team = |e: &Entity| e.team < 2 && e.cargo.iter().all(|c| c.team < 2);
+        m.w == MAP_SIZE
+            && m.h == MAP_SIZE
+            && [m.terrain.len(), m.occupied.len(), m.shade.len()].iter().all(|n| *n == tiles)
+            && self.teams.iter().all(|t| t.fog.len() == tiles)
+            && self.entities.iter().all(on_a_team)
+            && self.wrecks.iter().all(|x| x.team < 2)
+            && self.projectiles.iter().all(|x| x.team < 2)
+            && self.beams.iter().all(|x| x.team < 2)
+            && self.strikes.iter().all(|x| x.team < 2)
+            && self.winner.map_or(true, |t| t < 2)
+    }
+
+    /// A fingerprint of the whole simulation state. Two computers playing the
+    /// same game must agree on it; when they do not, they have drifted apart.
+    pub fn fingerprint(&self) -> u64 {
+        let bytes = bincode::serialize(self).unwrap_or_default();
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3))
     }
 
     // ---- commands (used by both the player's input and the AI) ----

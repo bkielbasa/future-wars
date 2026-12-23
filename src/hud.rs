@@ -80,7 +80,7 @@ pub fn buttons(menu: Menu, w: &World) -> Vec<(Rect, Kind)> {
 
 /// Advanced things stay locked until the player's Research Dome is finished.
 pub fn locked(w: &World, kind: Kind) -> bool {
-    kind.def().advanced && !w.teams[0].upgraded
+    kind.def().advanced && !w.teams[crate::me()].upgraded
 }
 
 pub fn over_ui(m: Vec2) -> bool {
@@ -111,7 +111,7 @@ fn meter(x: f32, label: &str, col: Color, stock: f32, cap: f32, income: f32, usa
 #[allow(clippy::too_many_arguments)]
 pub fn draw(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &Texture2D, selection: &[u32], menu: Menu, speed: f32, paused: bool) {
     let (sw, sh) = (screen_width(), screen_height());
-    let ts = &w.teams[0];
+    let ts = &w.teams[crate::me()];
 
     // Resource bar.
     draw_rectangle(0.0, 0.0, sw, TOP_H, BG);
@@ -138,7 +138,7 @@ pub fn draw(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &Textur
     }
     draw_texture_ex(fog, r.x, r.y, WHITE, params());
     for e in &w.entities {
-        if !(e.seen[0] || e.radar[0]) {
+        if !(e.seen[crate::me()] || e.radar[crate::me()]) {
             continue;
         }
         let p = e.pos * scale;
@@ -164,7 +164,7 @@ pub fn draw(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &Textur
         1 => {
             let e = sel[0];
             let d = e.kind.def();
-            draw_text(d.name, p.x + 12.0, p.y + 26.0, 20.0, TEAM_COLORS[0]);
+            draw_text(d.name, p.x + 12.0, p.y + 26.0, 20.0, TEAM_COLORS[crate::me()]);
             draw_text(&format!("Armour {:.0} / {:.0}", e.hp.max(0.0), d.hp), p.x + 12.0, p.y + 46.0, 15.0, TEXT);
             let line = if !e.complete {
                 format!("Under construction {:.0}%", e.progress * 100.0)
@@ -206,7 +206,7 @@ pub fn draw(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &Textur
             }
         }
         n => {
-            draw_text(&format!("{} units selected", n), p.x + 12.0, p.y + 26.0, 20.0, TEAM_COLORS[0]);
+            draw_text(&format!("{} units selected", n), p.x + 12.0, p.y + 26.0, 20.0, TEAM_COLORS[crate::me()]);
             let mut y = p.y + 44.0;
             let mut shown = 0;
             for k in MOBILE_UNITS.iter() {
@@ -225,8 +225,8 @@ pub fn draw(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &Textur
         let hot = rect.contains(m);
         let is_locked = locked(w, kind);
         draw_rectangle(rect.x, rect.y, rect.w, rect.h, if hot { Color::new(0.16, 0.2, 0.25, 1.0) } else { Color::new(0.1, 0.12, 0.15, 1.0) });
-        draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, 1.5, if hot && !is_locked { TEAM_COLORS[0] } else { EDGE });
-        let icon = sp.body(kind, 0);
+        draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, 1.5, if hot && !is_locked { TEAM_COLORS[crate::me()] } else { EDGE });
+        let icon = sp.body(kind, crate::me());
         let k = 28.0 / icon.width().max(icon.height());
         let size = vec2(icon.width(), icon.height()) * k;
         let at = vec2(rect.x + 19.0, rect.y + 19.0) - size / 2.0;
@@ -243,7 +243,7 @@ pub fn draw(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &Textur
         if let Menu::Factory(fid) = menu {
             let queued = w.entity(fid).map_or(0, |f| f.queue.iter().filter(|k| **k == kind).count());
             if queued > 0 {
-                draw_text(&format!("x{}", queued), rect.x + rect.w - 26.0, rect.y + 32.0, 16.0, TEAM_COLORS[0]);
+                draw_text(&format!("x{}", queued), rect.x + rect.w - 26.0, rect.y + 32.0, 16.0, TEAM_COLORS[crate::me()]);
             }
         }
     }
@@ -274,7 +274,7 @@ pub fn help_lines() -> Vec<(&'static str, f32, Color)> {
         "Ctrl+1-9 / 1-9 ........... control groups    Space / Tab ........ jump to Overseer / last alert",
         "Arrows or middle-drag .... scroll            Mouse wheel ........ zoom",
         "P pause   M mute all   N music   + / - speed   Esc cancel   F11 fullscreen (edge scroll)",
-        "F5 save   F9 load   F10 back to the main menu",
+        "F5 save   F9 load   F10 back to the main menu   (no saving or pausing in network games)",
         "Factory buttons: click to queue, Shift-click for five, right-click to unqueue",
         "",
         "Metal and energy flow continuously: income per second vs what your builders spend.",

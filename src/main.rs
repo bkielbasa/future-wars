@@ -5,6 +5,7 @@
 use future_wars::ai::{Ai, Difficulty};
 use future_wars::defs::*;
 use future_wars::map::*;
+use future_wars::net::{self, Hosting, Joining, Session};
 use future_wars::world::*;
 use macroquad::prelude::*;
 
@@ -17,7 +18,16 @@ use audio::{Audio, Cue};
 
 use hud::Menu;
 
-const PLAYER: usize = 0;
+/// The side this computer plays: 0, except for the guest of a network game.
+static ME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn me() -> usize {
+    ME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn set_me(team: usize) {
+    ME.store(team, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// What the player chose on the start screen.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -69,13 +79,7 @@ fn read_save() -> Result<SaveGame, String> {
         return Err(stale());
     }
     let save: SaveGame = bincode::deserialize(&bytes).map_err(|_| stale())?;
-    let tiles = (save.world.map.w.max(0) as usize) * (save.world.map.h.max(0) as usize);
-    let m = &save.world.map;
-    let sound = m.w == MAP_SIZE
-        && m.h == MAP_SIZE
-        && [m.terrain.len(), m.occupied.len(), m.shade.len()].iter().all(|n| *n == tiles)
-        && save.world.teams.iter().all(|t| t.fog.len() == tiles)
-        && save.world.entities.iter().all(|e| e.team < 2);
+    let sound = save.world.sane();
     if !sound || save.version != SAVE_VERSION {
         return Err("The saved game is damaged and cannot be loaded.".to_string());
     }
@@ -111,6 +115,10 @@ struct App {
     ai: Ai,
     /// Only used by the screenshot/demo mode, where the computer plays both sides.
     demo_ai: Option<Ai>,
+    /// A network game: the other side is a person, and there is no computer opponent.
+    net: Option<Session>,
+    /// Seconds the network game has been held up waiting for the other side.
+    stalled: f32,
     view: View,
     selection: Vec<u32>,
     groups: Vec<Vec<u32>>,
@@ -163,11 +171,13 @@ impl App {
         let fog_img = Image::gen_image_color(world.map.w as u16, world.map.h as u16, BLACK);
         let fog = Texture2D::from_image(&fog_img);
         fog.set_filter(FilterMode::Linear);
-        let cam = world.commander(PLAYER).map_or(world.map.center(world.map.starts[PLAYER]), |c| c.pos);
+        let cam = world.commander(me()).map_or(world.map.center(world.map.starts[me()]), |c| c.pos);
         App {
             world,
             ai,
             demo_ai: None,
+            net: None,
+            stalled: 0.0,
             view: View { cam, zoom: 1.0 },
             selection: vec![],
             groups: vec![vec![]; 10],
@@ -202,24 +212,70 @@ impl App {
         }
     }
 
+    /// Gives a command to the player's own side: at once when playing alone,
+    /// a moment later (on both computers together) in a network game.
+    fn issue(&mut self, cmd: Command) {
+        match &mut self.net {
+            Some(session) => session.issue(cmd),
+            None => {
+                self.world.execute(me(), &cmd);
+            }
+        }
+    }
+
+    fn order(&mut self, ids: &[u32], order: Order, queue: bool) {
+        if !ids.is_empty() {
+            self.issue(Command::Order { ids: ids.to_vec(), order, queue });
+        }
+    }
+
+    /// One frame of a network game: read the wire, step as far as the other
+    /// side's commands allow (a little faster when behind), send our own.
+    fn simulate_net(&mut self, dt: f32) {
+        let Some(session) = &mut self.net else { return };
+        session.receive(&mut self.world);
+        self.acc = (self.acc + dt).min(0.5);
+        let mut steps = (self.acc / DT) as u32;
+        self.acc -= steps as f32 * DT;
+        if session.lead(&self.world) > 4 {
+            steps += 2;
+        }
+        self.simulate(steps);
+        if let Some(session) = &mut self.net {
+            if session.waiting {
+                self.acc = 0.0;
+                self.stalled += dt;
+            } else {
+                self.stalled = 0.0;
+            }
+            session.flush();
+        }
+    }
+
     fn simulate(&mut self, steps: u32) {
         for _ in 0..steps {
-            self.ai.update(&mut self.world);
-            if let Some(ai) = &mut self.demo_ai {
-                ai.update(&mut self.world);
+            if let Some(session) = &mut self.net {
+                if !session.step(&mut self.world) {
+                    break;
+                }
+            } else {
+                self.ai.update(&mut self.world);
+                if let Some(ai) = &mut self.demo_ai {
+                    ai.update(&mut self.world);
+                }
+                self.world.step();
             }
-            self.world.step();
             self.heard.extend(self.world.sounds.iter().copied());
-            if let Some(s) = self.world.strikes.iter().find(|s| s.team != PLAYER && s.timer > LANCE_DELAY - 1.5 * DT) {
+            if let Some(s) = self.world.strikes.iter().find(|s| s.team != me() && s.timer > LANCE_DELAY - 1.5 * DT) {
                 self.attacked = Some((s.pos, true));
-            } else if let (Some(a), None) = (self.world.alerts.iter().find(|a| a.0 == PLAYER), self.attacked) {
+            } else if let (Some(a), None) = (self.world.alerts.iter().find(|a| a.0 == me()), self.attacked) {
                 self.attacked = Some((a.1, false));
             }
         }
         self.heard.truncate(128);
         if let (Some(winner), false) = (self.world.winner, self.announced) {
             self.announced = true;
-            self.cues.push(if winner == PLAYER { Cue::Victory } else { Cue::Defeat });
+            self.cues.push(if winner == me() { Cue::Victory } else { Cue::Defeat });
         }
     }
 
@@ -325,7 +381,7 @@ impl App {
     fn order_move(&mut self, p: Vec2, attack: bool, queue: bool) {
         for (id, spot) in self.formation(p) {
             let order = if attack { Order::AttackMove(spot) } else { Order::Move(spot) };
-            self.world.command(&[id], order, queue);
+            self.order(&[id], order, queue);
         }
     }
 
@@ -333,7 +389,7 @@ impl App {
     fn order_patrol(&mut self, p: Vec2, queue: bool) {
         for (id, spot) in self.formation(p) {
             if let Some(from) = self.world.entity(id).map(|e| e.pos) {
-                self.world.command(&[id], Order::Patrol { from, to: spot }, queue);
+                self.order(&[id], Order::Patrol { from, to: spot }, queue);
             }
         }
     }
@@ -350,7 +406,7 @@ impl App {
         if !any_mover && !lances.is_empty() {
             match lances.iter().find(|l| l.1) {
                 Some(&(id, _)) => {
-                    self.world.fire_lance(id, wm);
+                    self.issue(Command::Lance { id, target: wm });
                     self.cues.push(Cue::Order);
                     self.say("Orbital Lance fired");
                 }
@@ -362,35 +418,35 @@ impl App {
             return;
         }
         self.cues.push(Cue::Order);
-        if let Some(id) = self.entity_at(wm, |e| e.team != PLAYER && e.seen[PLAYER]) {
-            self.world.command(&sel, Order::Attack(id), queue);
+        if let Some(id) = self.entity_at(wm, |e| e.team != me() && e.seen[me()]) {
+            self.order(&sel, Order::Attack(id), queue);
             return;
         }
         let has_builder = self.world.entities.iter().any(|e| sel.contains(&e.id) && e.kind.is_builder());
         if has_builder {
-            let job = self.entity_at(wm, |e| e.team == PLAYER && e.kind.is_structure() && (!e.complete || e.kind.is_factory()));
+            let job = self.entity_at(wm, |e| e.team == me() && e.kind.is_structure() && (!e.complete || e.kind.is_factory()));
             if let Some(id) = job {
-                self.world.command(&sel, Order::Assist(id), queue);
+                self.order(&sel, Order::Assist(id), queue);
                 return;
             }
             let wreck = self.world.wrecks.iter().find(|w| w.pos.distance(wm) <= w.radius + 6.0).map(|w| w.id);
             if let Some(id) = wreck {
-                self.world.command(&sel, Order::Reclaim(id), queue);
+                self.order(&sel, Order::Reclaim(id), queue);
                 return;
             }
         }
         if any_mover {
             // Right-clicking one of your own units means "guard it".
-            if let Some(id) = self.entity_at(wm, |e| e.team == PLAYER && e.kind.def().speed > 0.0) {
+            if let Some(id) = self.entity_at(wm, |e| e.team == me() && e.kind.def().speed > 0.0) {
                 // Land units climb into a Landing Barge; everything else escorts it.
                 let barge = self.world.entity(id).is_some_and(|e| e.kind == Kind::Transport && e.complete);
                 let (riders, rest): (Vec<u32>, Vec<u32>) =
                     sel.iter().partition(|s| barge && self.world.entity(**s).is_some_and(|e| e.kind.can_board()));
                 if !riders.is_empty() {
-                    self.world.command(&riders, Order::Board(id), queue);
+                    self.order(&riders, Order::Board(id), queue);
                 }
                 if rest.iter().any(|s| *s != id) {
-                    self.world.command(&rest, Order::Guard(id), queue);
+                    self.order(&rest, Order::Guard(id), queue);
                 }
                 if !riders.is_empty() || rest.iter().any(|s| *s != id) {
                     return;
@@ -399,7 +455,7 @@ impl App {
             self.order_move(wm, false, queue);
         } else {
             for id in sel {
-                self.world.set_rally(id, wm);
+                self.issue(Command::Rally { factory: id, at: wm });
             }
         }
     }
@@ -422,7 +478,7 @@ impl App {
             }
             Menu::Factory(id) => {
                 for _ in 0..if shift { 5 } else { 1 } {
-                    self.world.enqueue(id, kind);
+                    self.issue(Command::Enqueue { factory: id, kind });
                 }
             }
             Menu::None => {}
@@ -453,14 +509,19 @@ impl App {
             self.to_menu = true;
             return;
         }
-        if is_key_pressed(KeyCode::F5) {
+        let solo = self.net.is_none();
+        if !solo && [KeyCode::F5, KeyCode::F9, KeyCode::P, KeyCode::Equal, KeyCode::Minus].iter().any(|k| is_key_pressed(*k)) {
+            self.say("Saving, pausing and speed are for single-player games");
+            self.cues.push(Cue::Error);
+        }
+        if solo && is_key_pressed(KeyCode::F5) {
             self.save();
         }
-        if is_key_pressed(KeyCode::F9) {
+        if solo && is_key_pressed(KeyCode::F9) {
             self.load();
             return;
         }
-        if self.world.winner.is_some() && is_key_pressed(KeyCode::R) {
+        if solo && self.world.winner.is_some() && is_key_pressed(KeyCode::R) {
             let fullscreen = self.fullscreen;
             *self = App::new(Setup { seed: self.setup.seed.wrapping_add(1), ..self.setup });
             self.show_help = false;
@@ -500,7 +561,7 @@ impl App {
             self.view.cam += before - self.view.to_world(m);
         }
         if is_key_pressed(KeyCode::Space) {
-            if let Some(c) = self.world.commander(PLAYER) {
+            if let Some(c) = self.world.commander(me()) {
                 self.view.cam = c.pos;
             }
         }
@@ -513,7 +574,7 @@ impl App {
 
         // Selection only ever holds the player's living things.
         let world = &self.world;
-        self.selection.retain(|id| world.entity(*id).is_some_and(|e| e.team == PLAYER));
+        self.selection.retain(|id| world.entity(*id).is_some_and(|e| e.team == me()));
         let menu = hud::menu(&self.world, &self.selection);
         if menu != Menu::Build {
             self.placing = None;
@@ -526,13 +587,15 @@ impl App {
         if is_key_pressed(KeyCode::N) {
             self.toggle_music = true;
         }
-        if is_key_pressed(KeyCode::P) {
+        if solo && is_key_pressed(KeyCode::P) {
             self.paused = !self.paused;
         }
-        if is_key_pressed(KeyCode::Equal) || is_key_pressed(KeyCode::KpAdd) {
+        if !solo {
+            // One shared clock: nobody pauses or fast-forwards a network game.
+        } else if is_key_pressed(KeyCode::Equal) || is_key_pressed(KeyCode::KpAdd) {
             self.speed = (self.speed + 1).min(4);
         }
-        if is_key_pressed(KeyCode::Minus) || is_key_pressed(KeyCode::KpSubtract) {
+        if solo && (is_key_pressed(KeyCode::Minus) || is_key_pressed(KeyCode::KpSubtract)) {
             self.speed = (self.speed - 1).max(1);
         }
         if is_key_pressed(KeyCode::Escape) {
@@ -546,7 +609,7 @@ impl App {
             }
         }
         if is_key_pressed(KeyCode::S) {
-            self.world.stop(&self.selection);
+            self.issue(Command::Stop { ids: self.selection.clone() });
         }
         if is_key_pressed(KeyCode::A) && !self.selection.is_empty() {
             self.attack_mode = true;
@@ -606,7 +669,7 @@ impl App {
                 let (tx, ty) = self.placement_tile(kind, wm);
                 if self.world.map.can_place(kind, tx, ty) {
                     let sel = self.selection.clone();
-                    self.world.command(&sel, Order::Build { kind, tx, ty, id: None }, shift);
+                    self.order(&sel, Order::Build { kind, tx, ty, id: None }, shift);
                     self.cues.push(Cue::Order);
                     if !shift {
                         self.placing = None;
@@ -624,7 +687,7 @@ impl App {
                 self.patrol_mode = false;
             } else if self.unload_mode {
                 let sel = self.selection.clone();
-                self.world.command(&sel, Order::Unload(wm), shift);
+                self.order(&sel, Order::Unload(wm), shift);
                 self.cues.push(Cue::Order);
                 self.unload_mode = false;
             } else {
@@ -638,10 +701,10 @@ impl App {
             if let Some(start) = self.drag_start.take() {
                 let mut picked: Vec<u32> = vec![];
                 if start.distance(m) < 6.0 {
-                    picked.extend(self.entity_at(wm, |e| e.team == PLAYER));
+                    picked.extend(self.entity_at(wm, |e| e.team == me()));
                 } else {
                     let rect = Rect::new(start.x.min(m.x), start.y.min(m.y), (start.x - m.x).abs(), (start.y - m.y).abs());
-                    let inside = |e: &&Entity| e.team == PLAYER && rect.contains(self.view.to_screen(e.pos));
+                    let inside = |e: &&Entity| e.team == me() && rect.contains(self.view.to_screen(e.pos));
                     picked = self.world.entities.iter().filter(inside).filter(|e| !e.kind.is_structure()).map(|e| e.id).collect();
                     if picked.is_empty() {
                         picked.extend(self.world.entities.iter().find(inside).map(|e| e.id));
@@ -675,7 +738,7 @@ impl App {
                 }
             } else if on_ui {
                 if let (Menu::Factory(id), Some((_, kind))) = (menu, hud::buttons(menu, &self.world).into_iter().find(|(r, _)| r.contains(m))) {
-                    self.world.dequeue(id, kind);
+                    self.issue(Command::Dequeue { factory: id, kind });
                 }
             } else {
                 self.right_click(wm, shift);
@@ -686,7 +749,7 @@ impl App {
     fn draw(&mut self) {
         clear_background(Color::new(0.02, 0.025, 0.035, 1.0));
         let time = get_time() as f32;
-        render::update_fog_image(&mut self.fog_img, &self.world.teams[PLAYER].fog);
+        render::update_fog_image(&mut self.fog_img, &self.world.teams[me()].fog);
         self.fog.update(&self.fog_img);
         render::draw_world(&self.world, &self.view, &self.sprites, &self.terrain, &self.fog, time, &self.selection);
 
@@ -750,13 +813,18 @@ impl App {
         }
 
         if let Some(winner) = self.world.winner {
-            let (title, col) = if winner == PLAYER {
+            let (title, col) = if winner == me() {
                 ("VICTORY", Color::new(0.4, 1.0, 0.5, 1.0))
             } else {
                 ("DEFEAT", Color::new(1.0, 0.4, 0.3, 1.0))
             };
             let line = format!("The {} holds the field.", TEAM_NAMES[winner]);
-            hud::draw_center(&[(title, 54.0, col), (&line, 20.0, WHITE), ("R new battlefield    F10 main menu", 18.0, GRAY)]);
+            let keys = if self.net.is_some() { "F10 main menu" } else { "R new battlefield    F10 main menu" };
+            hud::draw_center(&[(title, 54.0, col), (&line, 20.0, WHITE), (keys, 18.0, GRAY)]);
+        } else if let Some(why) = self.net.as_ref().and_then(|s| s.closed.clone()) {
+            hud::draw_center(&[("GAME OVER", 40.0, WHITE), (&why, 20.0, WHITE), ("F10 main menu", 18.0, GRAY)]);
+        } else if self.net.as_ref().is_some_and(|s| s.waiting) && self.stalled > 0.7 {
+            hud::draw_center(&[("Waiting for the other player...", 22.0, WHITE)]);
         } else if self.show_help {
             hud::draw_center(&hud::help_lines());
         }
@@ -773,6 +841,14 @@ fn main() {
         std::process::exit(1);
     }
     macroquad::Window::from_config(window_conf(), run());
+}
+
+/// What the start screen is waiting for, if anything.
+enum Lobby {
+    Idle,
+    /// Hosting: the battlefield is ready and goes to whoever joins.
+    Host(Hosting, Box<World>),
+    Join(Joining),
 }
 
 fn env_setup(seed: u64) -> Setup {
@@ -799,6 +875,22 @@ async fn run() {
     let mut audio = Audio::load().await;
     let mut screen = menu::MenuScreen::new(env_setup(seed), save_path().exists());
     let mut app: Option<App> = None;
+    if let Ok(page) = std::env::var("FUTURE_WARS_SHOT_MENU") {
+        screen.open(&page);
+    }
+    let mut lobby = Lobby::Idle;
+    // Debug hooks for trying a network game on one machine:
+    // FUTURE_WARS_AUTOHOST=1 hosts at once, FUTURE_WARS_AUTOJOIN=<address> joins,
+    // FUTURE_WARS_SNAP=<file.png> saves a frame after FUTURE_WARS_SNAP_SECS and quits.
+    let mut auto = if std::env::var("FUTURE_WARS_AUTOHOST").is_ok() {
+        menu::Choice::Host
+    } else if let Ok(addr) = std::env::var("FUTURE_WARS_AUTOJOIN") {
+        menu::Choice::Join(addr)
+    } else {
+        menu::Choice::None
+    };
+    let snap = std::env::var("FUTURE_WARS_SNAP").ok();
+    let snap_at: f64 = std::env::var("FUTURE_WARS_SNAP_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(5.0);
 
     // Debug hook: FUTURE_WARS_SHOT=<file.png> plays AI against AI for
     // FUTURE_WARS_SHOT_SECS seconds, saves one frame and quits. FUTURE_WARS_MAP
@@ -813,7 +905,7 @@ async fn run() {
     if shot.is_some() && std::env::var("FUTURE_WARS_SHOT_MENU").is_err() {
         let mut a = App::new(screen.setup);
         let secs: f32 = std::env::var("FUTURE_WARS_SHOT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(240.0);
-        a.demo_ai = Some(Ai::new(PLAYER, seed.wrapping_add(99)));
+        a.demo_ai = Some(Ai::new(me(), seed.wrapping_add(99)));
         a.show_help = false;
         a.simulate((secs / DT) as u32);
         if std::env::var("FUTURE_WARS_SHOT_RELOAD").is_ok() {
@@ -823,7 +915,7 @@ async fn run() {
         }
         a.heard.clear();
         a.cues.clear();
-        a.selection = a.world.entities.iter().filter(|e| e.team == PLAYER && e.kind.is_builder()).map(|e| e.id).take(1).collect();
+        a.selection = a.world.entities.iter().filter(|e| e.team == me() && e.kind.is_builder()).map(|e| e.id).take(1).collect();
         if let Ok(z) = std::env::var("FUTURE_WARS_SHOT_ZOOM") {
             a.view.zoom = z.parse().unwrap_or(1.0);
         }
@@ -832,7 +924,7 @@ async fn run() {
         }
         // FUTURE_WARS_SHOT_BARGE: look at (and select) the player's fullest Landing Barge.
         if std::env::var("FUTURE_WARS_SHOT_BARGE").is_ok() {
-            let barge = a.world.entities.iter().filter(|e| e.team == PLAYER && e.kind == Kind::Transport).max_by_key(|e| e.cargo.len());
+            let barge = a.world.entities.iter().filter(|e| e.team == me() && e.kind == Kind::Transport).max_by_key(|e| e.cargo.len());
             if let Some(e) = barge {
                 a.view.cam = e.pos;
                 a.selection = vec![e.id];
@@ -849,7 +941,50 @@ async fn run() {
         let dt = get_frame_time().min(0.1);
         match &mut app {
             None => {
-                let choice = if shot.is_none() { screen.update() } else { menu::Choice::None };
+                // A network game starts the moment the other side shows up.
+                match &mut lobby {
+                    Lobby::Idle => {}
+                    Lobby::Host(hosting, world) => {
+                        if let Some(session) = hosting.poll(world) {
+                            let Lobby::Host(_, world) = std::mem::replace(&mut lobby, Lobby::Idle) else { unreachable!() };
+                            set_me(0);
+                            let mut a = App::from_parts(screen.setup, *world, Ai::new(1, 0));
+                            a.net = Some(session);
+                            a.show_help = false;
+                            a.say("The other player has joined. Good luck!");
+                            screen.busy = None;
+                            audio.cue(Cue::Click);
+                            app = Some(a);
+                            continue;
+                        }
+                    }
+                    Lobby::Join(joining) => match joining.poll() {
+                        Ok(None) => {}
+                        Ok(Some((session, world))) => {
+                            lobby = Lobby::Idle;
+                            set_me(1);
+                            let setup = Setup { map: world.map.kind, ..screen.setup };
+                            let mut a = App::from_parts(setup, world, Ai::new(1, 0));
+                            a.net = Some(session);
+                            a.show_help = false;
+                            a.say("Connected. You are the red side. Good luck!");
+                            screen.busy = None;
+                            audio.cue(Cue::Click);
+                            app = Some(a);
+                            continue;
+                        }
+                        Err(why) => {
+                            lobby = Lobby::Idle;
+                            screen.busy = None;
+                            screen.message = Some(why);
+                            audio.cue(Cue::Error);
+                        }
+                    },
+                }
+                let choice = match std::mem::replace(&mut auto, menu::Choice::None) {
+                    menu::Choice::None if shot.is_none() => screen.update(),
+                    forced => forced,
+                };
                 if is_key_pressed(KeyCode::M) {
                     audio.toggle_mute();
                 }
@@ -862,11 +997,40 @@ async fn run() {
                     menu::Choice::Quit => break,
                     menu::Choice::Start => {
                         audio.cue(Cue::Click);
+                        set_me(0);
                         app = Some(App::new(screen.setup));
+                    }
+                    menu::Choice::Host => match Hosting::open(net::DEFAULT_PORT) {
+                        Ok(hosting) => {
+                            audio.cue(Cue::Click);
+                            let here = net::local_address().unwrap_or_else(|| "this computer's address".to_string());
+                            screen.busy = Some(vec![
+                                "Waiting for the other player".to_string(),
+                                format!("On your network they join:  {here}"),
+                                format!("Over the internet: forward TCP port {} to this computer", hosting.port),
+                                "and give them your public address.".to_string(),
+                            ]);
+                            let world = World::with_map(screen.setup.seed, screen.setup.map);
+                            lobby = Lobby::Host(hosting, Box::new(world));
+                        }
+                        Err(why) => {
+                            audio.cue(Cue::Error);
+                            screen.message = Some(why);
+                        }
+                    },
+                    menu::Choice::Join(address) => {
+                        audio.cue(Cue::Click);
+                        screen.busy = Some(vec![format!("Connecting to {address}")]);
+                        lobby = Lobby::Join(Joining::start(&address));
+                    }
+                    menu::Choice::Cancel => {
+                        lobby = Lobby::Idle;
+                        screen.busy = None;
                     }
                     menu::Choice::Load => match read_save() {
                         Ok(save) => {
                             audio.cue(Cue::Click);
+                            set_me(0);
                             app = Some(App::from_save(save));
                         }
                         Err(e) => {
@@ -880,7 +1044,9 @@ async fn run() {
                 if shot.is_none() {
                     a.input(dt);
                 }
-                if !a.paused && !a.show_help {
+                if a.net.is_some() {
+                    a.simulate_net(dt);
+                } else if !a.paused && !a.show_help {
                     a.acc += dt * a.speed as f32;
                     let steps = ((a.acc / DT) as u32).min(12);
                     a.acc -= steps as f32 * DT;
@@ -903,12 +1069,19 @@ async fn run() {
                 if a.to_menu {
                     screen = menu::MenuScreen::new(a.setup, save_path().exists());
                     app = None;
+                    set_me(0);
                 }
             }
         }
         audio.update();
         frame += 1;
         if let (Some(path), true) = (&shot, frame == 6) {
+            let mut img = get_screen_data();
+            img.bytes.chunks_exact_mut(4).for_each(|p| p[3] = 255);
+            img.export_png(path);
+            break;
+        }
+        if let (Some(path), true) = (&snap, get_time() >= snap_at) {
             let mut img = get_screen_data();
             img.bytes.chunks_exact_mut(4).for_each(|p| p[3] = 255);
             img.export_png(path);

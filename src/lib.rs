@@ -2,5 +2,6 @@
 pub mod ai;
 pub mod defs;
 pub mod map;
+pub mod net;
 pub mod rng;
 pub mod world;

@@ -311,7 +311,7 @@ pub fn draw_world(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &
     // Metal deposits.
     for &t in &w.map.metal {
         let p = w.map.center(t);
-        if w.fog_at(0, p) == 0 {
+        if w.fog_at(crate::me(), p) == 0 {
             continue;
         }
         let c = v.to_screen(p);
@@ -320,7 +320,7 @@ pub fn draw_world(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &
     }
 
     for wr in &w.wrecks {
-        if w.fog_at(0, wr.pos) != 2 {
+        if w.fog_at(crate::me(), wr.pos) != 2 {
             continue;
         }
         let c = v.to_screen(wr.pos);
@@ -337,9 +337,9 @@ pub fn draw_world(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &
             if layer != pass {
                 continue;
             }
-            if e.seen[0] {
+            if e.seen[crate::me()] {
                 draw_entity(w, sp, e, v, time);
-            } else if e.radar[0] && pass >= 1 {
+            } else if e.radar[crate::me()] && pass >= 1 {
                 let c = v.to_screen(e.pos);
                 let pulse = 0.5 + 0.5 * (time * 5.0).sin();
                 draw_poly_lines(c.x, c.y, 4, (7.0 + 2.0 * pulse) * z.max(0.6), 0.0, 1.5, fade(TEAM_COLORS[e.team], 0.6 + 0.4 * pulse));
@@ -349,7 +349,7 @@ pub fn draw_world(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &
 
     // Construction beams.
     for e in &w.entities {
-        if let (Some(t), true) = (e.working, e.seen[0]) {
+        if let (Some(t), true) = (e.working, e.seen[crate::me()]) {
             let (a, b) = (v.to_screen(e.pos), v.to_screen(t));
             let flick = 0.5 + 0.5 * (time * 30.0 + e.id as f32).sin();
             let j = dirv(time * 9.0 + e.id as f32) * 6.0 * z;
@@ -359,7 +359,7 @@ pub fn draw_world(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &
     }
 
     for p in &w.projectiles {
-        if w.fog_at(0, p.pos) != 2 {
+        if w.fog_at(crate::me(), p.pos) != 2 {
             continue;
         }
         let c = v.to_screen(p.pos);
@@ -393,7 +393,7 @@ pub fn draw_world(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &
 
     // Laser beams: one sprite stretched from muzzle to target, fading fast.
     for b in &w.beams {
-        if w.fog_at(0, b.from) != 2 && w.fog_at(0, b.to) != 2 {
+        if w.fog_at(crate::me(), b.from) != 2 && w.fog_at(crate::me(), b.to) != 2 {
             continue;
         }
         let (from, to) = (v.to_screen(b.from), v.to_screen(b.to));
@@ -410,7 +410,7 @@ pub fn draw_world(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &
     }
 
     for f in &w.effects {
-        if w.fog_at(0, f.pos) != 2 {
+        if w.fog_at(crate::me(), f.pos) != 2 {
             continue;
         }
         let c = v.to_screen(f.pos);
@@ -460,7 +460,7 @@ pub fn draw_world(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &
                 Order::Patrol { to, .. } => (to, Color::new(1.0, 0.65, 0.2, 0.5)),
                 Order::Unload(p) => (p, Color::new(0.4, 0.8, 1.0, 0.6)),
                 Order::Attack(id) | Order::Assist(id) | Order::Guard(id) | Order::Board(id) => match w.entity(id) {
-                    Some(t) => (t.pos, if t.team == 0 { Color::new(1.0, 0.9, 0.3, 0.5) } else { Color::new(1.0, 0.4, 0.3, 0.5) }),
+                    Some(t) => (t.pos, if t.team == crate::me() { Color::new(1.0, 0.9, 0.3, 0.5) } else { Color::new(1.0, 0.4, 0.3, 0.5) }),
                     None => continue,
                 },
                 Order::Reclaim(id) => match w.wrecks.iter().find(|x| x.id == id) {
@@ -489,7 +489,7 @@ pub fn draw_world(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &
             let (a, b) = (c, v.to_screen(r));
             draw_line(a.x, a.y, b.x, b.y, 1.0, Color::new(0.4, 0.8, 1.0, 0.5));
             draw_line(b.x, b.y, b.x, b.y - 14.0, 2.0, WHITE);
-            draw_triangle(vec2(b.x, b.y - 14.0), vec2(b.x + 9.0, b.y - 10.5), vec2(b.x, b.y - 7.0), TEAM_COLORS[0]);
+            draw_triangle(vec2(b.x, b.y - 14.0), vec2(b.x + 9.0, b.y - 10.5), vec2(b.x, b.y - 7.0), TEAM_COLORS[crate::me()]);
         }
         if selection.len() == 1 {
             if let Some(wp) = &d.weapon {
@@ -502,7 +502,7 @@ pub fn draw_world(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &
     }
 
     // Health and progress bars.
-    for e in w.entities.iter().filter(|e| e.seen[0]) {
+    for e in w.entities.iter().filter(|e| e.seen[crate::me()]) {
         let d = e.kind.def();
         let c = v.to_screen(e.pos);
         let half = (d.radius * z).max(8.0);
@@ -514,7 +514,7 @@ pub fn draw_world(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &
             bar(c, top, half, f, Color::new(1.0 - f, 0.25 + 0.75 * f, 0.2, 1.0));
         }
         // One pip per passenger, shown to the owner only.
-        if e.team == 0 && !e.cargo.is_empty() {
+        if e.team == crate::me() && !e.cargo.is_empty() {
             let n = e.cargo.len() as f32;
             for i in 0..e.cargo.len() {
                 let x = c.x + (i as f32 - (n - 1.0) / 2.0) * 6.0;
@@ -522,7 +522,7 @@ pub fn draw_world(w: &World, v: &View, sp: &Sprites, terrain: &Texture2D, fog: &
                 draw_rectangle(x - 1.5, c.y + top - 7.0, 3.0, 3.0, Color::new(0.4, 0.8, 1.0, 1.0));
             }
         }
-        if e.kind == Kind::Factory && e.complete && e.team == 0 && !e.queue.is_empty() {
+        if e.kind == Kind::Factory && e.complete && e.team == crate::me() && !e.queue.is_empty() {
             bar(c, top + 6.0, half, e.prod, Color::new(0.4, 0.8, 1.0, 1.0));
         }
     }
