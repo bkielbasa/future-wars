@@ -1,11 +1,14 @@
-//! Two-player network play.
+//! Network play for two to four people.
 //!
-//! Both computers run the same deterministic simulation and exchange only the
+//! Every computer runs the same deterministic simulation and exchange only the
 //! players' commands ("lockstep"). Time is cut into turns of TURN_TICKS steps;
-//! a command given during one turn is carried out DELAY turns later on both
-//! sides, and neither side starts a turn before it has the other's commands
-//! for it. Every few seconds the two compare a fingerprint of their worlds;
-//! if they ever differ, the host sends its whole world and the guest adopts it.
+//! a command given during one turn is carried out DELAY turns later everywhere,
+//! and nobody starts a turn before having everyone's commands for it. Guests
+//! talk only to the host, who passes their commands on to the others. Every
+//! few seconds each guest sends the host a fingerprint of its world; if it
+//! ever differs from the host's, the host sends that guest its whole world.
+//! A player who leaves is defeated on the same turn on every computer.
+use crate::defs::MAX_TEAMS;
 use crate::world::{Command, World};
 use bincode::Options;
 use serde::{Deserialize, Serialize};
@@ -23,16 +26,22 @@ const DELAY: u64 = 2;
 /// Turns between fingerprint comparisons.
 const CHECK_EVERY: u64 = 30;
 /// Bump when messages change shape.
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 const MAX_FRAME: usize = 32 << 20;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 enum Msg {
     Hello { protocol: u32, version: String },
-    /// The host's answer: the battlefield to play on.
-    Start { world: Vec<u8> },
+    /// Host to a waiting guest: how many players are in the lobby now.
+    Lobby { players: u8 },
+    /// Host to guest: the battlefield, and which side the guest plays.
+    Start { world: Vec<u8>, team: u8 },
     Refuse(String),
-    Turn { turn: u64, cmds: Vec<Command> },
+    /// A side's commands for one turn. Guests' "team" is ignored by the host,
+    /// which knows who is on the other end of each connection.
+    Turn { team: u8, turn: u64, cmds: Vec<Command> },
+    /// Host to guests: this side has left and is defeated at the start of "turn".
+    Gone { team: u8, turn: u64 },
     Check { turn: u64, epoch: u32, fingerprint: u64 },
     Sync { world: Vec<u8> },
     Bye,
@@ -56,13 +65,15 @@ struct Link {
     stream: TcpStream,
     inbox: Vec<u8>,
     outbox: Vec<u8>,
+    /// The other end has hung up; reported once everything it sent has been read.
+    ended: bool,
 }
 
 impl Link {
     fn new(stream: TcpStream) -> Result<Link, String> {
         stream.set_nonblocking(true).map_err(|e| e.to_string())?;
         let _ = stream.set_nodelay(true);
-        Ok(Link { stream, inbox: vec![], outbox: vec![] })
+        Ok(Link { stream, inbox: vec![], outbox: vec![], ended: false })
     }
 
     fn send(&mut self, msg: &Msg) {
@@ -91,13 +102,13 @@ impl Link {
     /// Every complete message that has arrived.
     fn poll(&mut self) -> Result<Vec<Msg>, String> {
         let mut buf = [0u8; 16384];
-        loop {
+        while !self.ended {
             match self.stream.read(&mut buf) {
-                Ok(0) => return Err("The other player disconnected.".to_string()),
+                Ok(0) => self.ended = true,
                 Ok(n) => self.inbox.extend(&buf[..n]),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => return Err("The other player disconnected.".to_string()),
+                Err(_) => self.ended = true,
             }
         }
         let mut msgs = vec![];
@@ -117,6 +128,10 @@ impl Link {
             at += 4 + len;
         }
         self.inbox.drain(..at);
+        // Last words (a refusal, a goodbye) are delivered before the hang-up is.
+        if self.ended && msgs.is_empty() {
+            return Err("The other player disconnected.".to_string());
+        }
         Ok(msgs)
     }
 }
@@ -135,10 +150,12 @@ pub fn local_address() -> Option<String> {
     (!ip.is_unspecified() && !ip.is_loopback()).then(|| ip.to_string())
 }
 
-/// The host, waiting for the other player to connect.
+/// The host's lobby: guests connect and wait until the host starts the match.
 pub struct Hosting {
     listener: TcpListener,
-    guest: Option<Link>,
+    /// Connected, but have not said hello yet.
+    strangers: Vec<Link>,
+    guests: Vec<Link>,
     pub port: u16,
 }
 
@@ -147,53 +164,94 @@ impl Hosting {
         let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("Cannot listen on port {port}: {e}"))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-        Ok(Hosting { listener, guest: None, port })
+        Ok(Hosting { listener, strangers: vec![], guests: vec![], port })
     }
 
-    /// Call every frame. Returns the session once a compatible guest has
-    /// joined; the guest is sent "world" to play on.
-    pub fn poll(&mut self, world: &World) -> Option<Session> {
-        if self.guest.is_none() {
-            if let Ok((stream, _)) = self.listener.accept() {
-                self.guest = Link::new(stream).ok();
-            }
-        }
-        let link = self.guest.as_mut()?;
-        let msgs = match link.poll() {
-            Ok(m) => m,
-            Err(_) => {
-                self.guest = None;
-                return None;
-            }
-        };
-        for msg in msgs {
-            match msg {
-                Msg::Hello { protocol, version: theirs } if protocol == PROTOCOL && theirs == version() => {
-                    let mut link = self.guest.take()?;
-                    link.send(&Msg::Start { world: pack_world(world) });
-                    let _ = link.flush();
-                    return Some(Session::new(link, 0));
-                }
-                Msg::Hello { version: theirs, .. } => {
-                    link.send(&Msg::Refuse(format!("The host runs version {}, you run {}.", version(), theirs)));
-                    let _ = link.flush();
-                    self.guest = None;
-                    return None;
-                }
-                _ => {
-                    self.guest = None;
-                    return None;
+    /// Everyone in the lobby, the host included.
+    pub fn players(&self) -> usize {
+        self.guests.len() + 1
+    }
+
+    /// Call every frame: lets people in and notices the ones who leave.
+    pub fn poll(&mut self) {
+        while let Ok((stream, _)) = self.listener.accept() {
+            if let Ok(link) = Link::new(stream) {
+                if self.strangers.len() < 16 {
+                    self.strangers.push(link);
                 }
             }
         }
-        None
+        let before = self.guests.len();
+        let mut i = 0;
+        while i < self.strangers.len() {
+            match self.strangers[i].poll() {
+                Err(_) => {
+                    self.strangers.remove(i);
+                }
+                Ok(msgs) if msgs.is_empty() => i += 1,
+                Ok(msgs) => {
+                    let mut link = self.strangers.remove(i);
+                    match &msgs[0] {
+                        // (Refusals wait for the hello, so that it is read before we hang up.)
+                        Msg::Hello { .. } if self.guests.len() + 1 >= MAX_TEAMS => {
+                            link.send(&Msg::Refuse("That game is full.".to_string()));
+                            let _ = link.flush();
+                        }
+                        Msg::Hello { protocol, version: theirs } if *protocol == PROTOCOL && *theirs == version() => self.guests.push(link),
+                        Msg::Hello { version: theirs, .. } => {
+                            link.send(&Msg::Refuse(format!("The host runs version {}, you run {}.", version(), theirs)));
+                            let _ = link.flush();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // A guest has nothing to say while waiting, so any read error means they left.
+        let mut left = false;
+        self.guests.retain_mut(|g| {
+            let ok = g.poll().is_ok_and(|msgs| msgs.is_empty()) && g.flush().is_ok();
+            left |= !ok;
+            ok
+        });
+        if left || self.guests.len() != before {
+            let players = self.players() as u8;
+            for g in self.guests.iter_mut() {
+                g.send(&Msg::Lobby { players });
+                let _ = g.flush();
+            }
+        }
+    }
+
+    /// Starts the match with everyone now in the lobby. "world" must have been
+    /// made for exactly players() sides; each guest gets a copy and a side.
+    pub fn start(self, world: &World) -> Session {
+        let bytes = pack_world(world);
+        let mut peers = vec![];
+        for (i, mut link) in self.guests.into_iter().enumerate() {
+            let team = i + 1;
+            link.send(&Msg::Start { world: bytes.clone(), team: team as u8 });
+            let _ = link.flush();
+            peers.push(Peer { team, link, epoch: 0, needs_sync: false, checks: BTreeMap::new() });
+        }
+        Session::new(0, world.teams.len(), peers)
     }
 }
 
-/// The guest, connecting to a host.
+/// How far a guest has got.
+pub enum Joined {
+    Connecting,
+    /// In the host's lobby with this many players, waiting for the host to start.
+    Waiting(usize),
+    /// The match has begun.
+    Ready(Box<(Session, World)>),
+}
+
+/// The guest, connecting to a host and waiting in its lobby.
 pub struct Joining {
     connecting: Option<Receiver<Result<TcpStream, String>>>,
     link: Option<Link>,
+    players: usize,
 }
 
 impl Joining {
@@ -203,11 +261,8 @@ impl Joining {
         let (tx, rx) = channel();
         // Looking up a name and connecting can take seconds; do it off the frame loop.
         std::thread::spawn(move || {
-            let target = if address.rsplit(':').next().is_some_and(|p| p.parse::<u16>().is_ok()) && address.contains(':') {
-                address.clone()
-            } else {
-                format!("{address}:{DEFAULT_PORT}")
-            };
+            let has_port = address.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok());
+            let target = if has_port { address.clone() } else { format!("{address}:{DEFAULT_PORT}") };
             let result = match target.to_socket_addrs().ok().and_then(|mut a| a.next()) {
                 None => Err(format!("Cannot find \"{address}\".")),
                 Some(addr) => TcpStream::connect_timeout(&addr, Duration::from_secs(6))
@@ -215,15 +270,14 @@ impl Joining {
             };
             let _ = tx.send(result);
         });
-        Joining { connecting: Some(rx), link: None }
+        Joining { connecting: Some(rx), link: None, players: 0 }
     }
 
-    /// Call every frame. Ok(None) while still trying; then the session and
-    /// the battlefield, or the reason it failed.
-    pub fn poll(&mut self) -> Result<Option<(Session, World)>, String> {
+    /// Call every frame.
+    pub fn poll(&mut self) -> Result<Joined, String> {
         if let Some(rx) = &self.connecting {
             match rx.try_recv() {
-                Err(TryRecvError::Empty) => return Ok(None),
+                Err(TryRecvError::Empty) => return Ok(Joined::Connecting),
                 Err(TryRecvError::Disconnected) => return Err("Could not connect.".to_string()),
                 Ok(Err(e)) => return Err(e),
                 Ok(Ok(stream)) => {
@@ -235,83 +289,127 @@ impl Joining {
                 }
             }
         }
-        let Some(link) = self.link.as_mut() else { return Ok(None) };
+        let Some(link) = self.link.as_mut() else { return Ok(Joined::Connecting) };
         link.flush()?;
-        for msg in link.poll()? {
+        let msgs = link.poll().map_err(|_| "The host closed the game.".to_string())?;
+        for msg in msgs {
             match msg {
-                Msg::Start { world } => {
+                Msg::Lobby { players } => self.players = players as usize,
+                Msg::Start { world, team } => {
                     let world = unpack_world(&world)?;
+                    let team = team as usize;
+                    if team == 0 || team >= world.teams.len() {
+                        return Err("The host answered with something unexpected.".to_string());
+                    }
                     let link = self.link.take().ok_or("Could not connect.")?;
-                    return Ok(Some((Session::new(link, 1), world)));
+                    let host = Peer { team: 0, link, epoch: 0, needs_sync: false, checks: BTreeMap::new() };
+                    let session = Session::new(team, world.teams.len(), vec![host]);
+                    return Ok(Joined::Ready(Box::new((session, world))));
                 }
                 Msg::Refuse(why) => return Err(why),
                 _ => return Err("The host answered with something unexpected.".to_string()),
             }
         }
-        Ok(None)
+        Ok(if self.players == 0 { Joined::Connecting } else { Joined::Waiting(self.players) })
     }
 }
 
-/// A network game in progress, seen from one side.
-pub struct Session {
+/// The other end of one connection: for the host, a guest; for a guest, the host.
+struct Peer {
+    team: usize,
     link: Link,
-    /// The side this computer plays: the host is 0, the guest 1.
+    /// How many times this guest has been handed the host's world.
+    epoch: u32,
+    needs_sync: bool,
+    /// Fingerprints this guest has reported, by turn.
+    checks: BTreeMap<u64, u64>,
+}
+
+/// A network game in progress, seen from one computer.
+pub struct Session {
+    /// The side this computer plays: the host is 0, guests 1 to 3.
     pub team: usize,
+    players: usize,
+    peers: Vec<Peer>,
     /// Commands given locally that have not been scheduled yet.
     pending: Vec<Command>,
-    mine: BTreeMap<u64, Vec<Command>>,
-    theirs: BTreeMap<u64, Vec<Command>>,
+    /// Every side's commands by turn (our own included).
+    turns: Vec<BTreeMap<u64, Vec<Command>>>,
+    /// For a side that has left: the turn at whose start it is defeated.
+    gone: Vec<Option<u64>>,
     /// The first turn we have not yet sent our commands for.
     next_to_send: u64,
     my_checks: BTreeMap<u64, u64>,
-    their_checks: BTreeMap<u64, u64>,
-    needs_sync: bool,
-    /// How many times the guest has been handed the host's world.
+    /// How many times a world has been handed over to repair a drift
+    /// (as host: to anyone; as guest: to us).
     pub resyncs: u32,
-    /// Set when the game cannot go on, with the reason.
+    /// Set when the game cannot go on (a guest that lost its host), with the reason.
     pub closed: Option<String>,
-    /// The last attempt to step found the other side's commands missing.
+    /// The last attempt to step found somebody's commands missing.
     pub waiting: bool,
+    /// Sides that have just left, for the client to announce.
+    pub left: Vec<usize>,
 }
 
 impl Session {
-    fn new(link: Link, team: usize) -> Session {
+    fn new(team: usize, players: usize, peers: Vec<Peer>) -> Session {
         // Nobody can have given a command for the first DELAY turns.
         let empty: BTreeMap<u64, Vec<Command>> = (0..DELAY).map(|t| (t, vec![])).collect();
         Session {
-            link,
             team,
+            players,
+            peers,
             pending: vec![],
-            mine: empty.clone(),
-            theirs: empty,
+            turns: vec![empty; players],
+            gone: vec![None; players],
             next_to_send: DELAY,
             my_checks: BTreeMap::new(),
-            their_checks: BTreeMap::new(),
-            needs_sync: false,
             resyncs: 0,
             closed: None,
             waiting: false,
+            left: vec![],
         }
     }
 
-    /// Hands in a command; both sides carry it out a couple of turns from now.
+    pub fn is_host(&self) -> bool {
+        self.team == 0
+    }
+
+    /// Hands in a command; everyone carries it out a couple of turns from now.
     pub fn issue(&mut self, cmd: Command) {
         if self.pending.len() < 256 {
             self.pending.push(cmd);
         }
     }
 
-    /// How many turns of the other side's commands are already here, beyond
-    /// the current one. A big number means this side is lagging behind.
+    /// How many turns of everybody else's commands are already here, beyond
+    /// the current one. A big number means this computer is lagging behind.
     pub fn lead(&self, world: &World) -> u64 {
         let turn = world.tick / TURN_TICKS;
-        self.theirs.keys().next_back().map_or(0, |last| last.saturating_sub(turn))
+        (0..self.players)
+            .filter(|t| *t != self.team && self.gone[*t].is_none())
+            .map(|t| self.turns[t].keys().next_back().map_or(0, |last| last.saturating_sub(turn)))
+            .min()
+            .unwrap_or(0)
     }
 
-    fn fail(&mut self, why: String) {
-        if self.closed.is_none() {
-            self.closed = Some(why);
+    fn broadcast(&mut self, msg: &Msg, except: usize) {
+        for p in self.peers.iter_mut().filter(|p| p.team != except) {
+            p.link.send(msg);
         }
+    }
+
+    /// Host only: a guest is gone. Everyone defeats that side on the first
+    /// turn it sent no commands for.
+    fn drop_guest(&mut self, team: usize) {
+        self.peers.retain(|p| p.team != team);
+        if self.gone[team].is_some() {
+            return;
+        }
+        let turn = self.turns[team].keys().next_back().map_or(0, |t| t + 1);
+        self.gone[team] = Some(turn);
+        self.left.push(team);
+        self.broadcast(&Msg::Gone { team: team as u8, turn }, team);
     }
 
     /// Reads what has arrived. Call once a frame before stepping.
@@ -319,47 +417,81 @@ impl Session {
         if self.closed.is_some() {
             return;
         }
-        let msgs = match self.link.poll() {
-            Ok(m) => m,
-            Err(e) => return self.fail(e),
-        };
-        for msg in msgs {
-            match msg {
-                Msg::Turn { turn, cmds } => {
-                    if cmds.len() <= 256 {
-                        self.theirs.entry(turn).or_insert(cmds);
+        let mut i = 0;
+        while i < self.peers.len() {
+            let from = self.peers[i].team;
+            let msgs = match self.peers[i].link.poll() {
+                Ok(m) => m,
+                Err(e) if self.is_host() => {
+                    let _ = e;
+                    self.drop_guest(from);
+                    continue;
+                }
+                Err(_) => {
+                    self.closed = Some("The host left the game.".to_string());
+                    return;
+                }
+            };
+            let mut dropped = false;
+            for msg in msgs {
+                if self.is_host() {
+                    match msg {
+                        Msg::Turn { turn, cmds, .. } if cmds.len() <= 256 => {
+                            if !self.turns[from].contains_key(&turn) {
+                                self.broadcast(&Msg::Turn { team: from as u8, turn, cmds: cmds.clone() }, from);
+                                self.turns[from].insert(turn, cmds);
+                            }
+                        }
+                        Msg::Check { turn, epoch, fingerprint } => {
+                            let p = &mut self.peers[i];
+                            if epoch == p.epoch {
+                                p.checks.insert(turn, fingerprint);
+                                if self.my_checks.get(&turn).is_some_and(|mine| *mine != fingerprint) {
+                                    p.needs_sync = true;
+                                }
+                            }
+                        }
+                        _ => {
+                            // Bye, or something a guest has no business sending.
+                            self.drop_guest(from);
+                            dropped = true;
+                            break;
+                        }
+                    }
+                } else {
+                    match msg {
+                        Msg::Turn { team, turn, cmds } if (team as usize) < self.players && team as usize != self.team && cmds.len() <= 256 => {
+                            self.turns[team as usize].entry(turn).or_insert(cmds);
+                        }
+                        Msg::Gone { team, turn } if (team as usize) < self.players && team as usize != self.team => {
+                            self.gone[team as usize] = Some(turn);
+                            self.left.push(team as usize);
+                        }
+                        Msg::Sync { world: bytes } => match unpack_world(&bytes) {
+                            Ok(w) if w.teams.len() == self.players => {
+                                *world = w;
+                                self.resyncs += 1;
+                                self.peers[i].epoch += 1;
+                            }
+                            _ => {
+                                self.closed = Some("The battlefield arrived damaged.".to_string());
+                                return;
+                            }
+                        },
+                        _ => {
+                            self.closed = Some("The host left the game.".to_string());
+                            return;
+                        }
                     }
                 }
-                Msg::Check { turn, epoch, fingerprint } => {
-                    if epoch == self.resyncs {
-                        self.their_checks.insert(turn, fingerprint);
-                        self.compare(turn);
-                    }
-                }
-                Msg::Sync { world: bytes } if self.team == 1 => match unpack_world(&bytes) {
-                    Ok(w) => {
-                        *world = w;
-                        self.resyncs += 1;
-                        self.my_checks.clear();
-                        self.their_checks.clear();
-                    }
-                    Err(e) => return self.fail(e),
-                },
-                Msg::Bye => return self.fail("The other player left the game.".to_string()),
-                _ => return self.fail("The other side sent something unexpected.".to_string()),
+            }
+            if !dropped {
+                i += 1;
             }
         }
     }
 
-    fn compare(&mut self, turn: u64) {
-        if let (Some(a), Some(b)) = (self.my_checks.get(&turn), self.their_checks.get(&turn)) {
-            if a != b {
-                self.needs_sync = true;
-            }
-        }
-    }
-
-    /// Advances the world by one step if the other side's commands allow it.
+    /// Advances the world by one step if everyone's commands allow it.
     /// Returns false (and sets "waiting") when it has to wait for them.
     pub fn step(&mut self, world: &mut World) -> bool {
         if self.closed.is_some() {
@@ -374,40 +506,62 @@ impl Session {
             let turn = world.tick / TURN_TICKS;
             if turn + DELAY >= self.next_to_send {
                 let cmds = std::mem::take(&mut self.pending);
-                self.link.send(&Msg::Turn { turn: turn + DELAY, cmds: cmds.clone() });
-                self.mine.insert(turn + DELAY, cmds);
+                let me = self.team;
+                self.broadcast(&Msg::Turn { team: me as u8, turn: turn + DELAY, cmds: cmds.clone() }, me);
+                self.turns[me].insert(turn + DELAY, cmds);
                 self.next_to_send = turn + DELAY + 1;
             }
-            if !self.theirs.contains_key(&turn) || !self.mine.contains_key(&turn) {
+            let ready = (0..self.players).all(|t| self.turns[t].contains_key(&turn) || self.gone[t].is_some_and(|g| turn >= g));
+            if !ready {
                 self.waiting = true;
                 return false;
             }
-            if self.team == 0 && self.needs_sync {
-                self.needs_sync = false;
-                self.resyncs += 1;
-                self.my_checks.clear();
-                self.their_checks.clear();
-                self.link.send(&Msg::Sync { world: pack_world(world) });
+            if self.is_host() {
+                // Anyone who drifted gets the world as it stands at the start of this turn.
+                let mut bytes = None;
+                for p in self.peers.iter_mut().filter(|p| p.needs_sync) {
+                    p.needs_sync = false;
+                    p.epoch += 1;
+                    p.checks.clear();
+                    self.resyncs += 1;
+                    p.link.send(&Msg::Sync { world: bytes.get_or_insert_with(|| pack_world(world)).clone() });
+                }
             }
             if turn % CHECK_EVERY == 0 {
                 let fingerprint = world.fingerprint();
-                self.my_checks.insert(turn, fingerprint);
-                self.link.send(&Msg::Check { turn, epoch: self.resyncs, fingerprint });
-                self.compare(turn);
-            }
-            // Always in the same order on both computers: host first.
-            let (host, guest) = if self.team == 0 { (&self.mine, &self.theirs) } else { (&self.theirs, &self.mine) };
-            for (team, cmds) in [(0, host.get(&turn)), (1, guest.get(&turn))] {
-                for cmd in cmds.into_iter().flatten() {
-                    world.execute(team, cmd);
+                if self.is_host() {
+                    self.my_checks.insert(turn, fingerprint);
+                    for p in self.peers.iter_mut() {
+                        if p.checks.get(&turn).is_some_and(|theirs| *theirs != fingerprint) {
+                            p.needs_sync = true;
+                        }
+                    }
+                } else if let Some(host) = self.peers.first_mut() {
+                    host.link.send(&Msg::Check { turn, epoch: host.epoch, fingerprint });
                 }
             }
-            // Keep a little history: after a resync the guest may replay a few turns.
+            // Always in the same order on every computer: side 0 first.
+            for team in 0..self.players {
+                match self.gone[team] {
+                    Some(g) if turn == g => world.defeat(team),
+                    Some(g) if turn > g => {}
+                    _ => {
+                        for cmd in self.turns[team].get(&turn).into_iter().flatten() {
+                            world.execute(team, cmd);
+                        }
+                    }
+                }
+            }
+            // Keep a little history: after a repair a guest may replay a few turns.
             let keep = turn.saturating_sub(64);
-            self.mine.retain(|t, _| *t >= keep);
-            self.theirs.retain(|t, _| *t >= keep);
-            self.my_checks.retain(|t, _| *t >= keep.saturating_sub(4 * CHECK_EVERY));
-            self.their_checks.retain(|t, _| *t >= keep.saturating_sub(4 * CHECK_EVERY));
+            for t in self.turns.iter_mut() {
+                t.retain(|k, _| *k >= keep);
+            }
+            let old = keep.saturating_sub(4 * CHECK_EVERY);
+            self.my_checks.retain(|k, _| *k >= old);
+            for p in self.peers.iter_mut() {
+                p.checks.retain(|k, _| *k >= old);
+            }
         }
         self.waiting = false;
         world.step();
@@ -416,9 +570,17 @@ impl Session {
 
     /// Sends what has piled up. Call once a frame after stepping.
     pub fn flush(&mut self) {
-        if self.closed.is_none() {
-            if let Err(e) = self.link.flush() {
-                self.fail(e);
+        let mut failed = vec![];
+        for p in self.peers.iter_mut() {
+            if p.link.flush().is_err() {
+                failed.push(p.team);
+            }
+        }
+        for team in failed {
+            if self.is_host() {
+                self.drop_guest(team);
+            } else if self.closed.is_none() {
+                self.closed = Some("The host left the game.".to_string());
             }
         }
     }
@@ -426,10 +588,10 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Best effort: tell the other side we are going.
-        if self.closed.is_none() {
-            self.link.send(&Msg::Bye);
-            let _ = self.link.flush();
+        // Best effort: tell the others we are going.
+        for p in self.peers.iter_mut() {
+            p.link.send(&Msg::Bye);
+            let _ = p.link.flush();
         }
     }
 }

@@ -12,7 +12,12 @@ Lowder's "Sea Warfare Set" (ships), both CC0.
 <out-dir> is assets/sprites; terrain tiles go to the sibling assets/terrain
 and explosion frames to assets/fx.
 
-Every sprite is written twice, recoloured for team 0 (blue) and team 1 (red).
+Every sprite is written for team 0 (blue) and team 1 (red) from the packs.
+Teams 2 (purple) and 3 (yellow) are then made from the blue set by turning
+its blues to the new colour; that step alone can be re-run without the packs:
+
+    prepare_sprites.py --teams <assets-dir>
+
 Vehicle art faces +y (down); a "top" image rotates around its own centre.
 """
 import colorsys
@@ -22,6 +27,8 @@ import sys
 from PIL import Image, ImageDraw
 
 TEAM_HUES = [205 / 360, 8 / 360]
+# Sides beyond the first two: (hue, saturation scale, brightness scale).
+EXTRA_TEAMS = {2: (278 / 360, 0.85, 1.0), 3: (47 / 360, 1.0, 1.12)}
 
 
 def recolor(img, hue, mode):
@@ -144,7 +151,41 @@ def terrain_and_fx(tanks, rts, out):
     t("shotOrange").save(os.path.join(fx, "flame.png"))
 
 
+def rehue(img, hue, sat, val):
+    """Turns everything blue in a team-0 sprite to another team's colour."""
+    out = img.convert("RGBA")
+    px = out.load()
+    for y in range(out.height):
+        for x in range(out.width):
+            r, g, b, a = px[x, y]
+            if a == 0:
+                continue
+            h, s, v = colorsys.rgb_to_hsv(r / 255, g / 255, b / 255)
+            if s < 0.12 or abs(h - TEAM_HUES[0]) > 32 / 360:
+                continue
+            r, g, b = colorsys.hsv_to_rgb(hue, min(1.0, s * sat), min(1.0, v * val))
+            px[x, y] = (int(r * 255), int(g * 255), int(b * 255), a)
+    return out
+
+
+def derive_teams(assets):
+    """Writes the _2 and _3 files next to every _0 sprite and projectile."""
+    for sub in ("sprites", "fx"):
+        folder = os.path.join(assets, sub)
+        for name in sorted(os.listdir(folder)):
+            if not name.endswith("_0.png") or not os.path.exists(os.path.join(folder, name[:-6] + "_1.png")):
+                continue
+            src = Image.open(os.path.join(folder, name))
+            for team, (hue, sat, val) in EXTRA_TEAMS.items():
+                # Solar panels are blue for everybody.
+                img = src.convert("RGBA") if name.startswith("solar_") else rehue(src, hue, sat, val)
+                img.save(os.path.join(folder, "%s_%d.png" % (name[:-6], team)))
+
+
 def main():
+    if sys.argv[1:2] == ["--teams"]:
+        derive_teams(sys.argv[2])
+        return
     tanks, rts, out, space, sea = sys.argv[1:6]
     os.makedirs(out, exist_ok=True)
     terrain_and_fx(tanks, rts, out)
@@ -247,6 +288,9 @@ def main():
         save(crop(sh(s(11))), "storage_body")
         save(crop(sh(s(3))), "factory_body")
         save(crop(sh(s(13))), "radar_body")
+
+
+    derive_teams(os.path.dirname(os.path.normpath(out)))
 
 
 if __name__ == "__main__":

@@ -52,7 +52,11 @@ pub struct Map {
     /// Tiles covered by a structure.
     pub occupied: Vec<bool>,
     pub metal: Vec<(i32, i32)>,
-    pub starts: [(i32, i32); 2],
+    /// Where each side begins. A two-sided map uses the first two (opposite
+    /// corners); a four-cornered map can seat up to four.
+    pub starts: [(i32, i32); 4],
+    /// Built the same from all four corners, so up to four sides get equal ground.
+    pub four_way: bool,
     /// Height noise in 0..1, kept for rendering variation.
     pub shade: Vec<f32>,
 }
@@ -83,18 +87,27 @@ impl Map {
         Self::generate_kind(seed, MapKind::Continent)
     }
 
+    /// A two-sided map: the same ground for both, mirrored through the centre.
     pub fn generate_kind(seed: u64, kind: MapKind) -> Map {
+        Self::generate_for(seed, kind, false)
+    }
+
+    /// "four_way" maps are the same from every corner and seat up to four sides.
+    pub fn generate_for(seed: u64, kind: MapKind, four_way: bool) -> Map {
         let mut s = seed;
         loop {
-            let m = Self::try_generate(s, kind);
-            let linked = m.find_path(m.center(m.starts[0]), m.center(m.starts[1])).is_some();
+            let m = Self::try_generate(s, kind, four_way);
+            let at = |i: usize| m.center(m.starts[i]);
+            let linked = m.find_path(at(0), at(1)).is_some();
+            // On a four-way map the neighbouring corner matters as much as the opposite one.
+            let linked_side = four_way && m.find_path(at(0), at(2)).is_some();
             let ok = if kind == MapKind::Islands {
                 let regions = m.land_regions();
                 let home = regions[(m.starts[0].1 * m.w + m.starts[0].0) as usize];
                 let deposits = m.metal.iter().filter(|t| regions[(t.1 * m.w + t.0) as usize] == home).count();
-                !linked && deposits >= 6
+                !linked && !linked_side && deposits >= if four_way { 5 } else { 6 }
             } else {
-                linked
+                linked && (linked_side || !four_way)
             };
             if ok {
                 return m;
@@ -103,7 +116,7 @@ impl Map {
         }
     }
 
-    fn try_generate(seed: u64, kind: MapKind) -> Map {
+    fn try_generate(seed: u64, kind: MapKind, four_way: bool) -> Map {
         let mut rng = Rng::new(seed);
         let (w, h) = (MAP_SIZE, MAP_SIZE);
         let (n1, n2) = (10usize, 21usize);
@@ -111,11 +124,19 @@ impl Map {
         let l2 = lattice(&mut rng, n2);
         let mut terrain = vec![Terrain::Grass; (w * h) as usize];
         let mut shade = vec![0.0; (w * h) as usize];
-        let starts = [(10, h - 11), (w - 11, 10)];
+        let starts = [(10, h - 11), (w - 11, 10), (10, 10), (w - 11, h - 11)];
+        let seats = if four_way { 4 } else { 2 };
         for y in 0..h {
             for x in 0..w {
                 // Mirror through the centre so both sides get the same ground.
-                let (sx, sy) = if (y, x) > (h - 1 - y, w - 1 - x) { (w - 1 - x, h - 1 - y) } else { (x, y) };
+                // (Four-way maps fold every corner onto the top-left one instead.)
+                let (sx, sy) = if four_way {
+                    (x.min(w - 1 - x), y.min(h - 1 - y))
+                } else if (y, x) > (h - 1 - y, w - 1 - x) {
+                    (w - 1 - x, h - 1 - y)
+                } else {
+                    (x, y)
+                };
                 let a = sample(&l1, n1, sx as f32 / w as f32 * (n1 - 1) as f32, sy as f32 / h as f32 * (n1 - 1) as f32);
                 let b = sample(&l2, n2, sx as f32 / w as f32 * (n2 - 1) as f32, sy as f32 / h as f32 * (n2 - 1) as f32);
                 let v = a * 0.7 + b * 0.3;
@@ -131,8 +152,7 @@ impl Map {
                 // Position relative to the centre: along the line joining the two
                 // bases, and across it (in tiles).
                 let (cx, cy) = (sx as f32 - (w - 1) as f32 / 2.0, sy as f32 - (h - 1) as f32 / 2.0);
-                let along = (cx - cy) * 0.7071;
-                let across = (cx + cy) * 0.7071;
+                let (along, across) = if four_way { ((cx + cy) * 0.7071, (cx - cy) * 0.7071) } else { ((cx - cy) * 0.7071, (cx + cy) * 0.7071) };
                 let big_water = match kind {
                     MapKind::Continent | MapKind::Islands => false,
                     MapKind::Channel => along.abs() < 50.0 && (across + (b - 0.5) * 8.0).abs() < 4.5,
@@ -144,11 +164,13 @@ impl Map {
                 if kind == MapKind::Islands {
                     // Land only inside a few ragged blobs (given for the mirrored
                     // half): the enemy's home island, the middle one, a corner one.
-                    let blobs = [
-                        (w as f32 - 11.0, 10.0, 21.0),
-                        ((w - 1) as f32 / 2.0, (h - 1) as f32 / 2.0, 13.0),
-                        (13.0, 13.0, 12.5),
-                    ];
+                    let mid = (w - 1) as f32 / 2.0;
+                    let blobs = if four_way {
+                        // A home island in the corner, the middle one, an islet on each edge.
+                        [(11.0, 11.0, 19.0), (mid, mid, 12.0), (mid, 9.0, 8.5), (9.0, mid, 8.5)]
+                    } else {
+                        [(w as f32 - 11.0, 10.0, 21.0), (mid, mid, 13.0), (13.0, 13.0, 12.5), (13.0, 13.0, 12.5)]
+                    };
                     let inside = blobs.iter().any(|&(bx, by, r)| {
                         let d = ((sx as f32 - bx).powi(2) + (sy as f32 - by).powi(2)).sqrt();
                         d / r + (b - 0.5) * 0.4 < 1.0
@@ -159,7 +181,7 @@ impl Map {
                 }
             }
         }
-        for &(sx, sy) in &starts {
+        for &(sx, sy) in &starts[..seats] {
             for y in sy - 8..=sy + 8 {
                 for x in sx - 8..=sx + 8 {
                     if x >= 0 && y >= 0 && x < w && y < h && (x - sx).pow(2) + (y - sy).pow(2) <= 64 {
@@ -205,28 +227,34 @@ impl Map {
                 }
             }
         }
-        let mut map = Map { kind, w, h, terrain, occupied: vec![false; (w * h) as usize], metal: vec![], starts, shade };
-        let mirror = |(x, y): (i32, i32)| (w - 1 - x, h - 1 - y);
+        let mut map = Map { kind, w, h, terrain, occupied: vec![false; (w * h) as usize], metal: vec![], starts, four_way, shade };
+        // Every deposit has a twin for each side.
+        let twins = |(x, y): (i32, i32)| -> Vec<(i32, i32)> {
+            if four_way {
+                vec![(x, y), (w - 1 - x, y), (x, h - 1 - y), (w - 1 - x, h - 1 - y)]
+            } else {
+                vec![(x, y), (w - 1 - x, h - 1 - y)]
+            }
+        };
         for (dx, dy) in [(5, -2), (-4, -4), (3, 5)] {
-            let t = (starts[0].0 + dx, starts[0].1 + dy);
-            map.metal.push(t);
-            map.metal.push(mirror(t));
+            map.metal.extend(twins((starts[0].0 + dx, starts[0].1 + dy)));
         }
+        let wanted = map.metal.len() + 28;
         let mut tries = 0;
-        while map.metal.len() < 6 + 28 && tries < 4000 {
+        while map.metal.len() < wanted && tries < 4000 {
             tries += 1;
             let t = (2 + rng.below(w as u32 - 4) as i32, 2 + rng.below(h as u32 - 4) as i32);
             let open = (-1..=1).all(|dy| (-1..=1).all(|dx| map.terrain_at(t.0 + dx, t.1 + dy) == Terrain::Grass));
             let far = |a: (i32, i32), b: (i32, i32), d: i32| (a.0 - b.0).pow(2) + (a.1 - b.1).pow(2) >= d * d;
+            let set = twins(t);
             if !open
                 || !map.metal.iter().all(|&m| far(m, t, 7))
-                || !far(mirror(t), t, 7)
-                || !starts.iter().all(|&s| far(s, t, 11))
+                || !set[1..].iter().all(|&o| far(o, t, 7))
+                || !starts[..seats].iter().all(|&s| far(s, t, 11))
             {
                 continue;
             }
-            map.metal.push(t);
-            map.metal.push(mirror(t));
+            map.metal.extend(set);
         }
         map
     }

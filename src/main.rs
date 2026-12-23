@@ -5,7 +5,7 @@
 use future_wars::ai::{Ai, Difficulty};
 use future_wars::defs::*;
 use future_wars::map::*;
-use future_wars::net::{self, Hosting, Joining, Session};
+use future_wars::net::{self, Hosting, Joined, Joining, Session};
 use future_wars::world::*;
 use macroquad::prelude::*;
 
@@ -35,16 +35,18 @@ pub struct Setup {
     pub map: MapKind,
     pub difficulty: Difficulty,
     pub seed: u64,
+    /// Computer opponents in a single-player match (1 to 3).
+    pub opponents: u8,
 }
 
-const SAVE_VERSION: u32 = 2;
+const SAVE_VERSION: u32 = 3;
 
 #[derive(serde::Serialize)]
 struct SaveRef<'a> {
     version: u32,
     setup: Setup,
     world: &'a World,
-    ai: &'a Ai,
+    ais: &'a [Ai],
 }
 
 #[derive(serde::Deserialize)]
@@ -52,7 +54,7 @@ struct SaveGame {
     version: u32,
     setup: Setup,
     world: World,
-    ai: Ai,
+    ais: Vec<Ai>,
 }
 
 /// One save slot, in the user's data directory (FUTURE_WARS_SAVE overrides it).
@@ -112,7 +114,8 @@ fn window_conf() -> Conf {
 
 struct App {
     world: World,
-    ai: Ai,
+    /// The computer opponents (none in a network game).
+    ais: Vec<Ai>,
     /// Only used by the screenshot/demo mode, where the computer plays both sides.
     demo_ai: Option<Ai>,
     /// A network game: the other side is a person, and there is no computer opponent.
@@ -160,12 +163,13 @@ struct App {
 
 impl App {
     fn new(setup: Setup) -> App {
-        let world = World::with_map(setup.seed, setup.map);
-        let ai = Ai::with_difficulty(1, setup.seed, setup.difficulty);
-        Self::from_parts(setup, world, ai)
+        let players = setup.opponents.clamp(1, 3) as usize + 1;
+        let world = World::with_players(setup.seed, setup.map, players, false);
+        let ais = (1..players).map(|t| Ai::with_difficulty(t, setup.seed.wrapping_add(t as u64 - 1), setup.difficulty)).collect();
+        Self::from_parts(setup, world, ais)
     }
 
-    fn from_parts(setup: Setup, world: World, ai: Ai) -> App {
+    fn from_parts(setup: Setup, world: World, ais: Vec<Ai>) -> App {
         let terrain = render::terrain_texture(&world.map);
         let minimap = render::minimap_texture(&world.map);
         let fog_img = Image::gen_image_color(world.map.w as u16, world.map.h as u16, BLACK);
@@ -174,7 +178,7 @@ impl App {
         let cam = world.commander(me()).map_or(world.map.center(world.map.starts[me()]), |c| c.pos);
         App {
             world,
-            ai,
+            ais,
             demo_ai: None,
             net: None,
             stalled: 0.0,
@@ -259,7 +263,9 @@ impl App {
                     break;
                 }
             } else {
-                self.ai.update(&mut self.world);
+                for ai in self.ais.iter_mut() {
+                    ai.update(&mut self.world);
+                }
                 if let Some(ai) = &mut self.demo_ai {
                     ai.update(&mut self.world);
                 }
@@ -273,9 +279,20 @@ impl App {
             }
         }
         self.heard.truncate(128);
-        if let (Some(winner), false) = (self.world.winner, self.announced) {
+        // Told once: either the match is decided, or this side is out of it.
+        let out = !self.world.teams[me()].alive;
+        if (self.world.winner.is_some() || out) && !self.announced {
             self.announced = true;
-            self.cues.push(if winner == me() { Cue::Victory } else { Cue::Defeat });
+            self.cues.push(if self.world.winner == Some(me()) { Cue::Victory } else { Cue::Defeat });
+            if out && self.world.winner.is_none() && self.net.is_some() {
+                self.say("Your Overseer is lost. You can keep watching");
+            }
+        }
+        if let Some(session) = &mut self.net {
+            for team in std::mem::take(&mut session.left) {
+                let text = format!("The {} player has left the game", TEAM_COLOUR_NAMES[team]);
+                self.toast = Some((text, get_time()));
+            }
         }
     }
 
@@ -305,7 +322,7 @@ impl App {
 
     fn save(&mut self) {
         let path = save_path();
-        let data = SaveRef { version: SAVE_VERSION, setup: self.setup, world: &self.world, ai: &self.ai };
+        let data = SaveRef { version: SAVE_VERSION, setup: self.setup, world: &self.world, ais: &self.ais };
         let result = bincode::serialize(&data).map_err(|e| e.to_string()).and_then(|bytes| {
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -325,9 +342,9 @@ impl App {
     }
 
     fn from_save(save: SaveGame) -> App {
-        let mut app = App::from_parts(save.setup, save.world, save.ai);
+        let mut app = App::from_parts(save.setup, save.world, save.ais);
         app.show_help = false;
-        app.announced = app.world.winner.is_some();
+        app.announced = app.world.winner.is_some() || !app.world.teams[me()].alive;
         app
     }
 
@@ -521,7 +538,8 @@ impl App {
             self.load();
             return;
         }
-        if solo && self.world.winner.is_some() && is_key_pressed(KeyCode::R) {
+        let over = self.world.winner.is_some() || !self.world.teams[me()].alive;
+        if solo && over && is_key_pressed(KeyCode::R) {
             let fullscreen = self.fullscreen;
             *self = App::new(Setup { seed: self.setup.seed.wrapping_add(1), ..self.setup });
             self.show_help = false;
@@ -812,13 +830,18 @@ impl App {
             }
         }
 
-        if let Some(winner) = self.world.winner {
+        let beaten = self.net.is_none() && !self.world.teams[me()].alive;
+        // Alone against computers there is nothing to watch once you are out.
+        if let Some(winner) = self.world.winner.or(beaten.then_some(usize::MAX)) {
             let (title, col) = if winner == me() {
                 ("VICTORY", Color::new(0.4, 1.0, 0.5, 1.0))
             } else {
                 ("DEFEAT", Color::new(1.0, 0.4, 0.3, 1.0))
             };
-            let line = format!("The {} holds the field.", TEAM_NAMES[winner]);
+            let line = match TEAM_NAMES.get(winner) {
+                Some(name) => format!("The {} holds the field.", name),
+                None => "Your Overseer is lost.".to_string(),
+            };
             let keys = if self.net.is_some() { "F10 main menu" } else { "R new battlefield    F10 main menu" };
             hud::draw_center(&[(title, 54.0, col), (&line, 20.0, WHITE), (keys, 18.0, GRAY)]);
         } else if let Some(why) = self.net.as_ref().and_then(|s| s.closed.clone()) {
@@ -846,9 +869,10 @@ fn main() {
 /// What the start screen is waiting for, if anything.
 enum Lobby {
     Idle,
-    /// Hosting: the battlefield is ready and goes to whoever joins.
-    Host(Hosting, Box<World>),
-    Join(Joining),
+    /// Hosting: people gather here until the host starts the match.
+    Host(Hosting),
+    /// Joining, with the address for the status line.
+    Join(Joining, String),
 }
 
 fn env_setup(seed: u64) -> Setup {
@@ -863,7 +887,8 @@ fn env_setup(seed: u64) -> Setup {
         Ok("hard") => Difficulty::Hard,
         _ => Difficulty::Normal,
     };
-    Setup { map, difficulty, seed }
+    let opponents = std::env::var("FUTURE_WARS_OPPONENTS").ok().and_then(|s| s.parse().ok()).unwrap_or(1u8).clamp(1, 3);
+    Setup { map, difficulty, seed, opponents }
 }
 
 async fn run() {
@@ -882,7 +907,9 @@ async fn run() {
     // Debug hooks for trying a network game on one machine:
     // FUTURE_WARS_AUTOHOST=1 hosts at once, FUTURE_WARS_AUTOJOIN=<address> joins,
     // FUTURE_WARS_SNAP=<file.png> saves a frame after FUTURE_WARS_SNAP_SECS and quits.
-    let mut auto = if std::env::var("FUTURE_WARS_AUTOHOST").is_ok() {
+    // FUTURE_WARS_AUTOHOST=<n> starts the match once n players are in the lobby.
+    let autostart: Option<usize> = std::env::var("FUTURE_WARS_AUTOHOST").ok().map(|s| s.parse().unwrap_or(2));
+    let mut auto = if autostart.is_some() {
         menu::Choice::Host
     } else if let Ok(addr) = std::env::var("FUTURE_WARS_AUTOJOIN") {
         menu::Choice::Join(addr)
@@ -941,33 +968,37 @@ async fn run() {
         let dt = get_frame_time().min(0.1);
         match &mut app {
             None => {
-                // A network game starts the moment the other side shows up.
+                // Waiting on the network: keep the lobby going and the status lines current.
+                let mut begin = false;
                 match &mut lobby {
                     Lobby::Idle => {}
-                    Lobby::Host(hosting, world) => {
-                        if let Some(session) = hosting.poll(world) {
-                            let Lobby::Host(_, world) = std::mem::replace(&mut lobby, Lobby::Idle) else { unreachable!() };
-                            set_me(0);
-                            let mut a = App::from_parts(screen.setup, *world, Ai::new(1, 0));
-                            a.net = Some(session);
-                            a.show_help = false;
-                            a.say("The other player has joined. Good luck!");
-                            screen.busy = None;
-                            audio.cue(Cue::Click);
-                            app = Some(a);
-                            continue;
-                        }
+                    Lobby::Host(hosting) => {
+                        hosting.poll();
+                        let n = hosting.players();
+                        let here = net::local_address().unwrap_or_else(|| "this computer's address".to_string());
+                        screen.can_begin = n >= 2;
+                        screen.busy = Some(vec![
+                            format!("Players in the lobby: {n} of {MAX_TEAMS}"),
+                            format!("On your network they join:  {here}"),
+                            format!("Over the internet: forward TCP port {} to this computer", hosting.port),
+                            "and give them your public address.".to_string(),
+                        ]);
+                        begin = autostart.is_some_and(|want| n >= want);
                     }
-                    Lobby::Join(joining) => match joining.poll() {
-                        Ok(None) => {}
-                        Ok(Some((session, world))) => {
+                    Lobby::Join(joining, address) => match joining.poll() {
+                        Ok(Joined::Connecting) => screen.busy = Some(vec![format!("Connecting to {address}")]),
+                        Ok(Joined::Waiting(n)) => {
+                            screen.busy = Some(vec![format!("In the lobby: {n} of {MAX_TEAMS} players"), "Waiting for the host to start the match.".to_string()]);
+                        }
+                        Ok(Joined::Ready(ready)) => {
+                            let (session, world) = *ready;
                             lobby = Lobby::Idle;
-                            set_me(1);
+                            set_me(session.team);
                             let setup = Setup { map: world.map.kind, ..screen.setup };
-                            let mut a = App::from_parts(setup, world, Ai::new(1, 0));
+                            let mut a = App::from_parts(setup, world, vec![]);
+                            a.say(&format!("The match begins. You are the {} side", TEAM_COLOUR_NAMES[session.team]));
                             a.net = Some(session);
                             a.show_help = false;
-                            a.say("Connected. You are the red side. Good luck!");
                             screen.busy = None;
                             audio.cue(Cue::Click);
                             app = Some(a);
@@ -982,6 +1013,7 @@ async fn run() {
                     },
                 }
                 let choice = match std::mem::replace(&mut auto, menu::Choice::None) {
+                    _ if begin => menu::Choice::Begin,
                     menu::Choice::None if shot.is_none() => screen.update(),
                     forced => forced,
                 };
@@ -1003,25 +1035,36 @@ async fn run() {
                     menu::Choice::Host => match Hosting::open(net::DEFAULT_PORT) {
                         Ok(hosting) => {
                             audio.cue(Cue::Click);
-                            let here = net::local_address().unwrap_or_else(|| "this computer's address".to_string());
-                            screen.busy = Some(vec![
-                                "Waiting for the other player".to_string(),
-                                format!("On your network they join:  {here}"),
-                                format!("Over the internet: forward TCP port {} to this computer", hosting.port),
-                                "and give them your public address.".to_string(),
-                            ]);
-                            let world = World::with_map(screen.setup.seed, screen.setup.map);
-                            lobby = Lobby::Host(hosting, Box::new(world));
+                            lobby = Lobby::Host(hosting);
                         }
                         Err(why) => {
                             audio.cue(Cue::Error);
                             screen.message = Some(why);
                         }
                     },
+                    menu::Choice::Begin => {
+                        if let Lobby::Host(hosting) = std::mem::replace(&mut lobby, Lobby::Idle) {
+                            if hosting.players() < 2 {
+                                lobby = Lobby::Host(hosting);
+                            } else {
+                                // Network games always use a four-cornered map, whoever turns up.
+                                let world = World::with_players(screen.setup.seed, screen.setup.map, hosting.players(), true);
+                                let session = hosting.start(&world);
+                                set_me(0);
+                                let mut a = App::from_parts(screen.setup, world, vec![]);
+                                a.net = Some(session);
+                                a.show_help = false;
+                                a.say("The match begins. You are the blue side");
+                                screen.busy = None;
+                                audio.cue(Cue::Click);
+                                app = Some(a);
+                                continue;
+                            }
+                        }
+                    }
                     menu::Choice::Join(address) => {
                         audio.cue(Cue::Click);
-                        screen.busy = Some(vec![format!("Connecting to {address}")]);
-                        lobby = Lobby::Join(Joining::start(&address));
+                        lobby = Lobby::Join(Joining::start(&address), address);
                     }
                     menu::Choice::Cancel => {
                         lobby = Lobby::Idle;

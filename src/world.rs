@@ -71,8 +71,8 @@ pub struct Entity {
     /// Where this builder's construction beam points this tick (for drawing).
     pub working: Option<Vec2>,
     /// Per team: directly visible / inside radar coverage.
-    pub seen: [bool; 2],
-    pub radar: [bool; 2],
+    pub seen: [bool; MAX_TEAMS],
+    pub radar: [bool; MAX_TEAMS],
     /// Orbital Lance: 0..1, fires at 1.
     pub charge: f32,
     /// Landing Barge: the units riding in it. They are out of the world until put ashore.
@@ -194,6 +194,8 @@ pub struct TeamState {
     pub upgraded: bool,
     /// Income multiplier (1.0 for a fair fight); the AI's difficulty sets it.
     pub bonus: f32,
+    /// Still in the match: its Overseer lives.
+    pub alive: bool,
 }
 
 /// Read-only copy of an entity taken at the start of a step.
@@ -211,8 +213,8 @@ struct Snap {
     structure: bool,
     tile: (i32, i32),
     producing: Option<Kind>,
-    seen: [bool; 2],
-    radar: [bool; 2],
+    seen: [bool; MAX_TEAMS],
+    radar: [bool; MAX_TEAMS],
     cargo: usize,
 }
 
@@ -245,7 +247,8 @@ pub struct World {
     pub projectiles: Vec<Projectile>,
     pub effects: Vec<Effect>,
     pub beams: Vec<Beam>,
-    pub teams: [TeamState; 2],
+    /// One per side in the match (two to four).
+    pub teams: Vec<TeamState>,
     pub tick: u64,
     pub winner: Option<usize>,
     /// 0..1, drives wind turbine output.
@@ -291,7 +294,14 @@ impl World {
     }
 
     pub fn with_map(seed: u64, kind: MapKind) -> World {
-        let map = Map::generate_kind(seed, kind);
+        Self::with_players(seed, kind, 2, false)
+    }
+
+    /// A match for two to four sides, every one against all the others. More
+    /// than two need a four-way map; two may use one (network games do).
+    pub fn with_players(seed: u64, kind: MapKind, players: usize, four_way: bool) -> World {
+        let players = players.clamp(2, MAX_TEAMS);
+        let map = Map::generate_for(seed, kind, four_way || players > 2);
         let n = (map.w * map.h) as usize;
         let team = || TeamState {
             metal: 500.0,
@@ -307,6 +317,7 @@ impl World {
             radars: vec![],
             upgraded: false,
             bonus: 1.0,
+            alive: true,
         };
         let mut w = World {
             map,
@@ -315,7 +326,7 @@ impl World {
             projectiles: vec![],
             effects: vec![],
             beams: vec![],
-            teams: [team(), team()],
+            teams: (0..players).map(|_| team()).collect(),
             tick: 0,
             winner: None,
             wind: 0.5,
@@ -328,7 +339,7 @@ impl World {
             events: vec![],
             in_update: false,
         };
-        for t in 0..2 {
+        for t in 0..players {
             let p = w.map.center(w.map.starts[t]);
             w.spawn(Kind::Commander, t, p);
         }
@@ -352,7 +363,8 @@ impl World {
     fn make(&mut self, kind: Kind, team: usize, pos: Vec2) -> Entity {
         let id = self.next_id;
         self.next_id += 1;
-        let facing = if team == 0 { -std::f32::consts::FRAC_PI_2 } else { std::f32::consts::FRAC_PI_2 };
+        // Sides that start at the bottom of the map face up it, and the other way round.
+        let facing = if team == 0 || team == 3 { -std::f32::consts::FRAC_PI_2 } else { std::f32::consts::FRAC_PI_2 };
         Entity {
             id,
             team,
@@ -376,8 +388,8 @@ impl World {
             rally: None,
             tile: (0, 0),
             working: None,
-            seen: [team == 0, team == 1],
-            radar: [false; 2],
+            seen: std::array::from_fn(|t| t == team),
+            radar: [false; MAX_TEAMS],
             charge: 0.0,
             cargo: vec![],
         }
@@ -426,6 +438,9 @@ impl World {
     /// Commands may come from the other end of a network game, so nothing in
     /// them is trusted: foreign ids are dropped and nonsense positions refused.
     pub fn execute(&mut self, team: usize, cmd: &Command) -> bool {
+        if team >= self.teams.len() {
+            return false;
+        }
         let owned = |w: &World, id: u32| w.entity(id).is_some_and(|e| e.team == team);
         let mine = |w: &World, ids: &[u32]| ids.iter().copied().filter(|id| owned(w, *id)).collect::<Vec<u32>>();
         match cmd {
@@ -473,17 +488,19 @@ impl World {
     pub fn sane(&self) -> bool {
         let m = &self.map;
         let tiles = (MAP_SIZE * MAP_SIZE) as usize;
-        let on_a_team = |e: &Entity| e.team < 2 && e.cargo.iter().all(|c| c.team < 2);
+        let n = self.teams.len();
+        let on_a_team = |e: &Entity| e.team < n && e.cargo.iter().all(|c| c.team < n);
         m.w == MAP_SIZE
             && m.h == MAP_SIZE
             && [m.terrain.len(), m.occupied.len(), m.shade.len()].iter().all(|n| *n == tiles)
             && self.teams.iter().all(|t| t.fog.len() == tiles)
             && self.entities.iter().all(on_a_team)
-            && self.wrecks.iter().all(|x| x.team < 2)
-            && self.projectiles.iter().all(|x| x.team < 2)
-            && self.beams.iter().all(|x| x.team < 2)
-            && self.strikes.iter().all(|x| x.team < 2)
-            && self.winner.map_or(true, |t| t < 2)
+            && (2..=MAX_TEAMS).contains(&n)
+            && self.wrecks.iter().all(|x| x.team < n)
+            && self.projectiles.iter().all(|x| x.team < n)
+            && self.beams.iter().all(|x| x.team < n)
+            && self.strikes.iter().all(|x| x.team < n)
+            && self.winner.map_or(true, |t| t < n)
     }
 
     /// A fingerprint of the whole simulation state. Two computers playing the
@@ -496,7 +513,7 @@ impl World {
     // ---- commands (used by both the player's input and the AI) ----
 
     pub fn command(&mut self, ids: &[u32], order: Order, queue: bool) {
-        let upgraded = [self.teams[0].upgraded, self.teams[1].upgraded];
+        let upgraded: Vec<bool> = self.teams.iter().map(|t| t.upgraded).collect();
         for e in self.entities.iter_mut().filter(|e| ids.contains(&e.id)) {
             let d = e.kind.def();
             let ok = match order {
@@ -625,8 +642,8 @@ impl World {
         let ctx = Ctx { snaps: &snaps, index: &index };
 
         // Income and storage.
-        let mut inc = [(0.0f32, 0.0f32); 2];
-        let mut cap = [(0.0f32, 0.0f32); 2];
+        let mut inc = [(0.0f32, 0.0f32); MAX_TEAMS];
+        let mut cap = [(0.0f32, 0.0f32); MAX_TEAMS];
         // Passengers still count: an Overseer at sea keeps its reactor running.
         for e in self.entities.iter().flat_map(|e| std::iter::once(e).chain(e.cargo.iter())).filter(|e| e.complete) {
             let d = e.kind.def();
@@ -639,7 +656,7 @@ impl World {
             cap[e.team].0 += d.store_m;
             cap[e.team].1 += d.store_e;
         }
-        for t in 0..2 {
+        for t in 0..self.teams.len() {
             let ts = &mut self.teams[t];
             ts.cap_m = cap[t].0.max(100.0);
             ts.cap_e = cap[t].1.max(100.0);
@@ -1222,7 +1239,7 @@ impl World {
         let events = std::mem::take(&mut self.events);
 
         // Everyone who wants to spend this tick shares the same shortfall.
-        let mut need = [(0.0f32, 0.0f32); 2];
+        let mut need = [(0.0f32, 0.0f32); MAX_TEAMS];
         for ev in &events {
             if let Event::Work { team, kind, amount, .. } = ev {
                 let d = kind.def();
@@ -1231,8 +1248,8 @@ impl World {
                 need[*team].1 += d.cost_e * f;
             }
         }
-        let mut ratio = [1.0f32; 2];
-        for t in 0..2 {
+        let mut ratio = [1.0f32; MAX_TEAMS];
+        for t in 0..self.teams.len() {
             let ts = &mut self.teams[t];
             let rm = if need[t].0 > 0.0 { (ts.metal / need[t].0).min(1.0) } else { 1.0 };
             let re = if need[t].1 > 0.0 { (ts.energy / need[t].1).min(1.0) } else { 1.0 };
@@ -1384,7 +1401,23 @@ impl World {
         }
     }
 
-    /// Removes the dead, leaving wrecks; a dead commander ends the match.
+    /// Takes a side out of the match: everything it owns blows up, and when
+    /// only one side is left, that side has won.
+    pub fn defeat(&mut self, team: usize) {
+        if team >= self.teams.len() || !self.teams[team].alive || self.winner.is_some() {
+            return;
+        }
+        self.teams[team].alive = false;
+        for e in self.entities.iter_mut().filter(|e| e.team == team) {
+            e.hp = 0.0;
+        }
+        let mut alive = (0..self.teams.len()).filter(|t| self.teams[*t].alive);
+        if let (Some(last), None) = (alive.next(), alive.next()) {
+            self.winner = Some(last);
+        }
+    }
+
+    /// Removes the dead, leaving wrecks; a side whose Overseer dies is out.
     fn reap(&mut self) {
         let mut dead = vec![];
         let mut lost_at_sea = None;
@@ -1400,7 +1433,7 @@ impl World {
             false
         });
         if let Some(team) = lost_at_sea {
-            self.winner = Some(1 - team);
+            self.defeat(team);
         }
         for (kind, team, pos, tile, progress, angle) in dead {
             let d = kind.def();
@@ -1408,7 +1441,7 @@ impl World {
                 self.map.set_occupied(tile.0, tile.1, d.size, false);
             }
             if kind == Kind::Commander {
-                self.winner = Some(1 - team);
+                self.defeat(team);
                 self.fx(pos, Fx::Explosion, 1.2, 160.0);
             } else {
                 let metal = d.cost_m * 0.5 * progress;
@@ -1429,7 +1462,7 @@ impl World {
 
     fn update_fog(&mut self) {
         let (w, h) = (self.map.w, self.map.h);
-        for t in 0..2 {
+        for t in 0..self.teams.len() {
             let ts = &mut self.teams[t];
             for v in ts.fog.iter_mut() {
                 if *v == 2 {
@@ -1465,7 +1498,7 @@ impl World {
         for e in self.entities.iter_mut() {
             let t = self.map.tile_of(e.pos);
             let i = (t.1.clamp(0, self.map.h - 1) * w + t.0.clamp(0, w - 1)) as usize;
-            for team in 0..2 {
+            for team in 0..self.teams.len() {
                 e.seen[team] = team == e.team || self.teams[team].fog[i] == 2;
                 e.radar[team] = self.teams[team].radars.iter().any(|(p, r)| p.distance(e.pos) <= *r);
             }

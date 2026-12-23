@@ -1,50 +1,73 @@
 use future_wars::ai::find_site;
 use future_wars::defs::Kind;
 use future_wars::map::MapKind;
-use future_wars::net::{Hosting, Joining, Session, TURN_TICKS};
+use future_wars::net::{Hosting, Joined, Joining, Session, TURN_TICKS};
 use future_wars::rng::Rng;
 use future_wars::world::{Command, Order, World};
 use macroquad::math::vec2;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-/// Hosts on a free port and joins it over the loopback interface.
-fn connect(world: &World) -> (Session, Session, World) {
+type Side = (Session, World);
+
+/// Hosts on a free port, lets "guests" people join over the loopback
+/// interface, and starts the match. Side 0 is the host.
+fn connect(guests: usize, seed: u64, kind: MapKind) -> Vec<Side> {
     let mut hosting = Hosting::open(0).expect("a free port");
-    let mut joining = Joining::start(&format!("127.0.0.1:{}", hosting.port));
+    let address = format!("127.0.0.1:{}", hosting.port);
+    let mut joining: Vec<Joining> = vec![];
     let deadline = Instant::now() + Duration::from_secs(10);
-    let (mut host, mut guest) = (None, None);
-    while host.is_none() || guest.is_none() {
-        assert!(Instant::now() < deadline, "the two sides never met");
-        if host.is_none() {
-            host = hosting.poll(world);
+    // One at a time, so the sides are handed out in a known order.
+    for i in 0..guests {
+        joining.push(Joining::start(&address));
+        loop {
+            assert!(Instant::now() < deadline, "guest {i} never got into the lobby");
+            hosting.poll();
+            let seen: Vec<usize> = joining
+                .iter_mut()
+                .map(|j| match j.poll().expect("joining works") {
+                    Joined::Waiting(n) => n,
+                    _ => 0,
+                })
+                .collect();
+            if hosting.players() == i + 2 && seen.iter().all(|n| *n == i + 2) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
-        if guest.is_none() {
-            guest = joining.poll().expect("joining works");
-        }
-        std::thread::sleep(Duration::from_millis(2));
     }
-    let (guest, guest_world) = guest.unwrap();
-    (host.unwrap(), guest, guest_world)
+    let world = World::with_players(seed, kind, guests + 1, true);
+    let print = world.fingerprint();
+    let mut sides = vec![(hosting.start(&world), world)];
+    for (i, j) in joining.iter_mut().enumerate() {
+        loop {
+            assert!(Instant::now() < deadline, "the match never started for guest {i}");
+            if let Joined::Ready(ready) = j.poll().expect("joining works") {
+                let (session, world) = *ready;
+                assert_eq!(session.team, i + 1);
+                assert_eq!(world.fingerprint(), print, "every guest plays on the host's battlefield");
+                sides.push((session, world));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    sides
 }
 
-/// Runs both sides like two frame loops until each has reached "until" ticks,
-/// recording a fingerprint of each world at every turn boundary on the way.
-fn play(
-    sides: &mut [(Session, World); 2],
-    until: u64,
-    prints: &mut [BTreeMap<u64, u64>; 2],
-    mut each_frame: impl FnMut(usize, &mut Session, &World),
-) {
+/// Runs every side like its own frame loop until each has reached "until"
+/// ticks, recording a fingerprint of each world at every turn boundary.
+fn play(sides: &mut [Side], until: u64, prints: &mut [BTreeMap<u64, u64>], mut each_frame: impl FnMut(usize, &mut Session, &World)) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while sides.iter().any(|s| s.1.tick < until) {
-        assert!(Instant::now() < deadline, "stuck at ticks {} and {}", sides[0].1.tick, sides[1].1.tick);
+    while sides.iter().any(|s| s.1.tick < until && s.1.winner.is_none()) {
+        let ticks: Vec<u64> = sides.iter().map(|s| s.1.tick).collect();
+        assert!(Instant::now() < deadline, "stuck at ticks {ticks:?}");
         for (i, (session, world)) in sides.iter_mut().enumerate() {
             assert_eq!(session.closed, None);
             session.receive(world);
             each_frame(i, session, world);
             for _ in 0..4 {
-                if world.tick >= until {
+                if world.tick >= until || world.winner.is_some() {
                     break;
                 }
                 if world.tick % TURN_TICKS == 0 {
@@ -60,18 +83,22 @@ fn play(
     }
 }
 
-#[test]
-fn two_computers_play_the_same_game() {
-    let world = World::with_map(4, MapKind::Islands);
-    let (host, guest, guest_world) = connect(&world);
-    assert_eq!((host.team, guest.team), (0, 1));
-    assert_eq!(world.fingerprint(), guest_world.fingerprint(), "the guest plays on the host's battlefield");
+fn assert_same(prints: &[BTreeMap<u64, u64>], from: u64, at_least: usize) {
+    let shared: Vec<u64> = prints[0].keys().copied().filter(|t| *t >= from && prints.iter().all(|p| p.contains_key(t))).collect();
+    assert!(shared.len() >= at_least, "only {} turns to compare", shared.len());
+    for t in shared {
+        for p in prints {
+            assert_eq!(p[&t], prints[0][&t], "the worlds differ at tick {t}");
+        }
+    }
+}
 
-    let mut sides = [(host, world), (guest, guest_world)];
-    let mut prints = [BTreeMap::new(), BTreeMap::new()];
+/// Every player nudges their Overseer about, builds now and then, and tries
+/// (in vain) to order somebody else's Overseer around.
+fn busy_players() -> impl FnMut(usize, &mut Session, &World) {
     let mut rng = Rng::new(9);
     let mut frame = 0u32;
-    play(&mut sides, 1500, &mut prints, |team, session, world| {
+    move |team, session, world| {
         frame += 1;
         let Some(com) = world.commander(team) else { return };
         let base = world.map.center(world.map.starts[team]);
@@ -84,18 +111,21 @@ fn two_computers_play_the_same_game() {
                 session.issue(Command::Order { ids: vec![com.id], order: Order::Build { kind: Kind::Solar, tx, ty, id: None }, queue: false });
             }
         }
-        // Trying to boss the other side's Overseer around does nothing.
         if frame % 90 == 1 {
-            if let Some(foe) = world.commander(1 - team) {
+            let other = (team + 1) % world.teams.len();
+            if let Some(foe) = world.commander(other) {
                 session.issue(Command::Order { ids: vec![foe.id], order: Order::Move(base), queue: false });
             }
         }
-    });
-    let shared: Vec<u64> = prints[0].keys().copied().filter(|t| prints[1].contains_key(t)).collect();
-    assert!(shared.len() > 400);
-    for t in &shared {
-        assert_eq!(prints[0][t], prints[1][t], "the two worlds differ at tick {t}");
     }
+}
+
+#[test]
+fn two_computers_play_the_same_game() {
+    let mut sides = connect(1, 4, MapKind::Islands);
+    let mut prints = vec![BTreeMap::new(); 2];
+    play(&mut sides, 1500, &mut prints, busy_players());
+    assert_same(&prints, 0, 400);
     let (a, b) = (&sides[0].1, &sides[1].1);
     assert!(a.entities.iter().any(|e| e.kind == Kind::Solar), "commands really were carried out");
     for team in 0..2 {
@@ -103,23 +133,78 @@ fn two_computers_play_the_same_game() {
         assert!(com.pos.distance(a.map.center(a.map.starts[team])) < 400.0, "nobody moved the other side's Overseer");
         assert_eq!(com.pos, b.commander(team).unwrap().pos);
     }
-    assert_eq!((sides[0].0.resyncs, sides[1].0.resyncs), (0, 0), "no repair was needed");
+    assert!(sides.iter().all(|s| s.0.resyncs == 0), "no repair was needed");
+}
+
+#[test]
+fn four_play_together_and_one_leaving_is_defeated_everywhere() {
+    let mut sides = connect(3, 7, MapKind::Continent);
+    assert_eq!(sides[0].1.teams.len(), 4);
+    let mut prints = vec![BTreeMap::new(); 4];
+    play(&mut sides, 600, &mut prints, busy_players());
+    assert_same(&prints, 0, 190);
+    assert!(sides.iter().all(|s| s.0.resyncs == 0));
+
+    // The purple player (side 2) closes the game.
+    let quitter = sides.remove(2);
+    drop(quitter);
+    let mut later = vec![BTreeMap::new(); 3];
+    play(&mut sides, 1500, &mut later, busy_players());
+    assert_same(&later, 700, 250);
+    for (session, world) in &sides {
+        assert!(!world.teams[2].alive, "side 2 is out on every computer");
+        assert!(world.commander(2).is_none());
+        assert!(world.entities.iter().all(|e| e.team != 2));
+        assert_eq!(world.winner, None, "three are still fighting");
+        assert_eq!(session.left, vec![2]);
+    }
+
+    // The other two guests go as well; the host is the last one standing.
+    sides.truncate(1);
+    let (session, world) = &mut sides[0];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while world.winner.is_none() {
+        assert!(Instant::now() < deadline, "the host never noticed");
+        session.receive(world);
+        session.step(world);
+        session.flush();
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    assert_eq!(world.winner, Some(0));
+}
+
+#[test]
+fn the_last_player_left_wins() {
+    let mut sides = connect(1, 3, MapKind::Continent);
+    let mut prints = vec![BTreeMap::new(); 2];
+    play(&mut sides, 90, &mut prints, |_, _, _| {});
+    let guest = sides.remove(1);
+    drop(guest);
+    let (session, world) = &mut sides[0];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while world.winner.is_none() {
+        assert!(Instant::now() < deadline, "the host never noticed");
+        session.receive(world);
+        session.step(world);
+        session.flush();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(world.winner, Some(0));
+    assert_eq!(session.closed, None);
 }
 
 #[test]
 fn a_drifted_guest_is_put_right_by_the_host() {
-    let world = World::with_map(2, MapKind::Continent);
-    let (host, guest, guest_world) = connect(&world);
-    let mut sides = [(host, world), (guest, guest_world)];
-    let mut prints = [BTreeMap::new(), BTreeMap::new()];
+    let mut sides = connect(2, 2, MapKind::Continent);
+    let mut prints = vec![BTreeMap::new(); 3];
     play(&mut sides, 200, &mut prints, |_, _, _| {});
 
-    // Something goes wrong on the guest's computer.
+    // Something goes wrong on one guest's computer.
     sides[1].1.teams[1].metal = 123.0;
     sides[1].1.entities[0].pos += vec2(5.0, 0.0);
-    let mut later = [BTreeMap::new(), BTreeMap::new()];
+    let mut later = vec![BTreeMap::new(); 3];
     play(&mut sides, 900, &mut later, |team, session, world| {
-        // Both keep playing while it is sorted out.
+        // Everybody keeps playing while it is sorted out.
         if world.tick % 60 == 0 {
             if let Some(com) = world.commander(team) {
                 let p = com.pos + vec2(30.0, 0.0);
@@ -128,39 +213,60 @@ fn a_drifted_guest_is_put_right_by_the_host() {
         }
     });
     assert_eq!(sides[0].0.resyncs, 1, "the host noticed once");
-    assert_eq!(sides[1].0.resyncs, 1, "and the guest took the host's world");
-    for t in (600..900).step_by(TURN_TICKS as usize) {
-        assert_eq!(later[0][&t], later[1][&t], "still apart at tick {t}");
-    }
-    assert_eq!(sides[0].1.fingerprint(), sides[1].1.fingerprint());
+    assert_eq!(sides[1].0.resyncs, 1, "the drifted guest took the host's world");
+    assert_eq!(sides[2].0.resyncs, 0, "the other guest was left alone");
+    assert_same(&later, 600, 90);
 }
 
 #[test]
-fn leaving_and_wrong_addresses_are_reported() {
-    let world = World::new(1);
-    let (host, mut guest, mut guest_world) = connect(&world);
-    drop(host);
+fn a_lost_host_a_full_lobby_and_a_wrong_address_are_reported() {
+    let mut sides = connect(1, 1, MapKind::Continent);
+    let (mut guest, mut guest_world) = sides.remove(1);
+    drop(sides);
     let deadline = Instant::now() + Duration::from_secs(10);
     while guest.closed.is_none() {
         assert!(Instant::now() < deadline);
         guest.receive(&mut guest_world);
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(!guest.step(&mut guest_world), "a closed game does not move");
+    assert!(!guest.step(&mut guest_world), "a game without its host does not move");
+
+    let wait = |hosting: &mut Option<&mut Hosting>, j: &mut Joining| -> Result<usize, String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline);
+            if let Some(h) = hosting {
+                h.poll();
+            }
+            match j.poll()? {
+                Joined::Waiting(n) => return Ok(n),
+                _ => std::thread::sleep(Duration::from_millis(3)),
+            }
+        }
+    };
+    // Three guests fill a lobby; the fourth is turned away.
+    let mut hosting = Hosting::open(0).unwrap();
+    let address = format!("127.0.0.1:{}", hosting.port);
+    let mut inside = vec![];
+    for i in 0..3 {
+        let mut j = Joining::start(&address);
+        assert_eq!(wait(&mut Some(&mut hosting), &mut j), Ok(i + 2));
+        inside.push(j);
+    }
+    let mut late = Joining::start(&address);
+    assert_eq!(wait(&mut Some(&mut hosting), &mut late), Err("That game is full.".to_string()));
+    // Someone leaves the lobby: the host counts again.
+    inside.pop();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while hosting.players() != 3 {
+        assert!(Instant::now() < deadline);
+        hosting.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
 
     // Nobody listens here: open a port to learn a free number, then close it.
     let port = Hosting::open(0).unwrap().port;
-    let mut joining = Joining::start(&format!("127.0.0.1:{port}"));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(Instant::now() < deadline);
-        match joining.poll() {
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Ok(Some(_)) => panic!("joined a game nobody hosts"),
-            Err(why) => {
-                assert!(why.contains("Nobody is hosting"), "{why}");
-                break;
-            }
-        }
-    }
+    let mut nowhere = Joining::start(&format!("127.0.0.1:{port}"));
+    let why = wait(&mut None, &mut nowhere).unwrap_err();
+    assert!(why.contains("Nobody is hosting"), "{why}");
 }

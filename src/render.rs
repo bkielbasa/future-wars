@@ -5,28 +5,33 @@ use future_wars::map::*;
 use future_wars::world::*;
 use macroquad::prelude::*;
 
-pub const TEAM_COLORS: [Color; 2] = [Color::new(0.25, 0.68, 1.0, 1.0), Color::new(1.0, 0.36, 0.2, 1.0)];
+pub const TEAM_COLORS: [Color; 4] = [
+    Color::new(0.25, 0.68, 1.0, 1.0),
+    Color::new(1.0, 0.36, 0.2, 1.0),
+    Color::new(0.74, 0.47, 1.0, 1.0),
+    Color::new(1.0, 0.84, 0.22, 1.0),
+];
 const PX: u32 = 8;
 const QUARTER: f32 = std::f32::consts::FRAC_PI_2;
 
 /// Team-coloured sprites, indexed by Kind as usize, then team. The art is
 /// embedded in the binary; see assets/CREDITS.md for where it comes from.
 pub struct Sprites {
-    body: Vec<[Texture2D; 2]>,
+    body: Vec<[Texture2D; 4]>,
     /// The part that turns with the weapon (or sits on top of the hull).
-    top: Vec<Option<[Texture2D; 2]>>,
+    top: Vec<Option<[Texture2D; 4]>>,
     /// Five frames each, played over an effect's lifetime.
     explosion: Vec<Texture2D>,
     smoke: Vec<Texture2D>,
     /// Projectiles, drawn facing up in the art. Bullets and rockets are per team.
-    bullet: [Texture2D; 2],
-    rocket: [Texture2D; 2],
+    bullet: [Texture2D; 4],
+    rocket: [Texture2D; 4],
     shell: Texture2D,
     flame: Texture2D,
     deposit: Texture2D,
     /// Laser beam (stretched between muzzle and target) and impact flare, per team.
-    laser: [Texture2D; 2],
-    flare: [Texture2D; 2],
+    laser: [Texture2D; 4],
+    flare: [Texture2D; 4],
 }
 
 fn load(bytes: &[u8]) -> Texture2D {
@@ -40,6 +45,8 @@ macro_rules! pair {
         [
             load(include_bytes!(concat!("../assets/sprites/", $name, "_0.png"))),
             load(include_bytes!(concat!("../assets/sprites/", $name, "_1.png"))),
+            load(include_bytes!(concat!("../assets/sprites/", $name, "_2.png"))),
+            load(include_bytes!(concat!("../assets/sprites/", $name, "_3.png"))),
         ]
     };
 }
@@ -104,8 +111,18 @@ impl Sprites {
                 None,
                 None,
             ],
-            laser: [load(include_bytes!("../assets/fx/laser_0.png")), load(include_bytes!("../assets/fx/laser_1.png"))],
-            flare: [load(include_bytes!("../assets/fx/flare_0.png")), load(include_bytes!("../assets/fx/flare_1.png"))],
+            laser: [
+                load(include_bytes!("../assets/fx/laser_0.png")),
+                load(include_bytes!("../assets/fx/laser_1.png")),
+                load(include_bytes!("../assets/fx/laser_2.png")),
+                load(include_bytes!("../assets/fx/laser_3.png")),
+            ],
+            flare: [
+                load(include_bytes!("../assets/fx/flare_0.png")),
+                load(include_bytes!("../assets/fx/flare_1.png")),
+                load(include_bytes!("../assets/fx/flare_2.png")),
+                load(include_bytes!("../assets/fx/flare_3.png")),
+            ],
             explosion: vec![
                 load(include_bytes!("../assets/fx/explosion_0.png")),
                 load(include_bytes!("../assets/fx/explosion_1.png")),
@@ -120,8 +137,18 @@ impl Sprites {
                 load(include_bytes!("../assets/fx/smoke_3.png")),
                 load(include_bytes!("../assets/fx/smoke_4.png")),
             ],
-            bullet: [load(include_bytes!("../assets/fx/bullet_0.png")), load(include_bytes!("../assets/fx/bullet_1.png"))],
-            rocket: [load(include_bytes!("../assets/fx/rocket_0.png")), load(include_bytes!("../assets/fx/rocket_1.png"))],
+            bullet: [
+                load(include_bytes!("../assets/fx/bullet_0.png")),
+                load(include_bytes!("../assets/fx/bullet_1.png")),
+                load(include_bytes!("../assets/fx/bullet_2.png")),
+                load(include_bytes!("../assets/fx/bullet_3.png")),
+            ],
+            rocket: [
+                load(include_bytes!("../assets/fx/rocket_0.png")),
+                load(include_bytes!("../assets/fx/rocket_1.png")),
+                load(include_bytes!("../assets/fx/rocket_2.png")),
+                load(include_bytes!("../assets/fx/rocket_3.png")),
+            ],
             shell: load(include_bytes!("../assets/fx/shell.png")),
             flame: load(include_bytes!("../assets/fx/flame.png")),
             deposit: load(include_bytes!("../assets/terrain/deposit.png")),

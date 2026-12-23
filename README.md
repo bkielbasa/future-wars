@@ -17,16 +17,23 @@ Download the file for your system from the
 
 ## Playing over a network
 
-Two people can play each other, one on each computer, both running the same version.
+Two to four people can play, one on each computer, everyone against everyone.
+All of them need the same version of the game.
 
 1. One player chooses **Host a network game**, picks a map and presses Host game.
-   The game shows the address to give to the other player.
-2. The other chooses **Join a network game**, types that address and connects.
-   The match starts at once; the host plays blue, the guest red.
+   The game shows the address to give to the others, and how many have joined.
+2. The others choose **Join a network game**, type that address and connect.
+3. When everybody is in, the host presses Enter and the match starts.
+   The host plays blue; the others are red, purple and yellow in the order they joined.
+
+A player whose Overseer is destroyed is out and can keep watching; so is a player
+who leaves. The last side standing wins. If the host leaves, the match ends.
 
 On a home network this works as it is. Over the internet the host has to forward
-TCP port 7777 on their router to their computer and give the guest their public
+TCP port 7777 on their router to their computer and give the others their public
 address. Saving, pausing and changing speed are for single-player games only.
+
+Alone, you can fight one to three computer opponents (Single player, Enemies).
 
 ## Build from source
 

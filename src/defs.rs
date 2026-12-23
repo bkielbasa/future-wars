@@ -355,4 +355,8 @@ impl Kind {
     }
 }
 
-pub const TEAM_NAMES: [&str; 2] = ["Meridian Compact", "Ashen Legion"];
+/// The most sides a match can have.
+pub const MAX_TEAMS: usize = 4;
+pub const TEAM_NAMES: [&str; MAX_TEAMS] = ["Meridian Compact", "Ashen Legion", "Violet Accord", "Gilded Host"];
+/// What a player would call each side.
+pub const TEAM_COLOUR_NAMES: [&str; MAX_TEAMS] = ["blue", "red", "purple", "yellow"];

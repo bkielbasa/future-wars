@@ -144,8 +144,21 @@ impl Ai {
         let team = self.team;
         let easy = self.difficulty == Difficulty::Easy;
         w.teams[team].bonus = self.difficulty.income();
-        let foe = 1 - team;
+        if team >= w.teams.len() || !w.teams[team].alive {
+            return;
+        }
         let base = w.map.center(w.map.starts[team]);
+        // With several enemies, the campaign goes round the map: each side
+        // marches on the next one clockwise that still stands, so that nobody
+        // is everybody's first target. (Anyone who comes near is fought anyway.)
+        const CLOCKWISE: [usize; 4] = [2, 3, 1, 0];
+        let mut foe = CLOCKWISE[team % 4];
+        while foe != team && (foe >= w.teams.len() || !w.teams[foe].alive) {
+            foe = CLOCKWISE[foe];
+        }
+        if foe == team {
+            return;
+        }
         let foe_base = w.map.center(w.map.starts[foe]);
         let minutes = w.tick as f32 * DT / 60.0;
         if self.regions.is_empty() {

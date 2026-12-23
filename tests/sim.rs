@@ -536,3 +536,91 @@ fn ai_invades_across_the_sea() {
     assert!(landed_at.is_some(), "the AI never put anyone ashore (it owns {army} things)");
     assert_eq!(w.winner, Some(1), "landed at {landed_at:?} min; after {:.1} min, AI owns {army} things", w.tick as f32 * DT / 60.0);
 }
+
+#[test]
+fn four_way_maps_treat_every_corner_alike() {
+    for kind in MapKind::ALL {
+        for seed in [1u64, 2, 3] {
+            let m = Map::generate_for(seed, kind, true);
+            assert!(m.four_way);
+            assert_eq!(m.terrain, Map::generate_for(seed, kind, true).terrain);
+            for y in 0..m.h {
+                for x in 0..m.w {
+                    let here = m.terrain_at(x, y);
+                    assert_eq!(here, m.terrain_at(m.w - 1 - x, y));
+                    assert_eq!(here, m.terrain_at(x, m.h - 1 - y));
+                }
+            }
+            let regions = m.land_regions();
+            let at = |i: usize| m.center(m.starts[i]);
+            for i in 1..4 {
+                let walkable = m.find_path(at(0), at(i)).is_some();
+                assert_eq!(walkable, kind != MapKind::Islands, "{kind:?} {seed}: corner 0 to corner {i}");
+            }
+            for i in 0..4 {
+                let home = region(&m, &regions, at(i));
+                let ore = m.metal.iter().filter(|t| region(&m, &regions, m.center(**t)) == home).count();
+                assert!(home != 0 && ore >= 5, "{kind:?} {seed}: corner {i} has {ore} deposits");
+                if kind != MapKind::Continent {
+                    let yard = find_water_site(&m, at(i), &[]).expect("a shore near every base");
+                    assert!(m.center(yard).distance(at(i)) < 900.0, "{kind:?} {seed}: corner {i}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn with_four_sides_the_last_one_standing_wins() {
+    let mut w = World::with_players(5, MapKind::Continent, 4, true);
+    assert_eq!(w.teams.len(), 4);
+    for t in 0..4 {
+        assert_eq!(w.map.tile_of(w.commander(t).unwrap().pos), w.map.starts[t]);
+    }
+    // Everyone is everyone's enemy: a red tank beside the purple Overseer gets shot at.
+    let purple = w.commander(2).unwrap().pos;
+    let tank = w.spawn(Kind::LightTank, 1, purple + vec2(90.0, 0.0));
+    let turret = find_site(&w.map, Kind::Turret, w.map.center(w.map.starts[3]), &[]).unwrap();
+    w.place_structure(Kind::Turret, 3, turret.0, turret.1, true).unwrap();
+    run(&mut w, 30.0);
+    assert!(w.entity(tank).is_none(), "the purple Overseer dealt with the intruder");
+
+    // Yellow loses its Overseer: its turret goes with it, and the war goes on.
+    let yellow = w.commander(3).unwrap().id;
+    w.entity_mut(yellow).unwrap().hp = 0.0;
+    run(&mut w, 0.5);
+    assert!(!w.teams[3].alive);
+    assert!(w.entities.iter().all(|e| e.team != 3));
+    assert_eq!(w.winner, None);
+    assert!(!w.execute(3, &future_wars::world::Command::Stop { ids: vec![yellow] }));
+
+    w.defeat(1);
+    assert_eq!(w.winner, None);
+    w.defeat(2);
+    assert_eq!(w.winner, Some(0));
+    // Once decided, nothing changes the result.
+    w.defeat(0);
+    assert_eq!(w.winner, Some(0));
+    assert!(w.teams[0].alive);
+}
+
+#[test]
+fn three_computers_fight_it_out() {
+    let mut w = World::with_players(8, MapKind::Continent, 4, true);
+    let mut ais: Vec<Ai> = (1..4).map(|t| Ai::new(t, 8 + t as u64)).collect();
+    let mut first_out = None;
+    for _ in 0..(60.0 * 60.0 / DT) as u32 {
+        for ai in ais.iter_mut() {
+            ai.update(&mut w);
+        }
+        w.step();
+        if first_out.is_none() && w.teams.iter().any(|t| !t.alive) {
+            first_out = Some(w.tick as f32 * DT / 60.0);
+        }
+        if w.winner.is_some() {
+            break;
+        }
+    }
+    let alive: Vec<bool> = w.teams.iter().map(|t| t.alive).collect();
+    assert!(w.winner.is_some_and(|t| t != 0), "after {:.0} min: alive {alive:?}, first out at {first_out:?}", w.tick as f32 * DT / 60.0);
+}

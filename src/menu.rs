@@ -20,6 +20,8 @@ pub enum Choice {
     Host,
     /// Join the network game at this address.
     Join(String),
+    /// Host: start the match with whoever is in the lobby.
+    Begin,
     /// Stop waiting for the network.
     Cancel,
     Quit,
@@ -36,6 +38,7 @@ enum Page {
 #[derive(Clone, Copy, PartialEq)]
 enum Row {
     Map,
+    Enemies,
     Opponent,
     Seed,
 }
@@ -45,6 +48,7 @@ enum Action {
     Go(Page),
     Map(usize),
     Difficulty(usize),
+    Enemies(u8),
     SeedDown,
     SeedUp,
     SeedRandom,
@@ -61,12 +65,14 @@ pub struct MenuScreen {
     pub message: Option<String>,
     /// While the network is being waited on: what to tell the player.
     pub busy: Option<Vec<String>>,
+    /// While busy as a host: enough players are in the lobby to start.
+    pub can_begin: bool,
     page: Page,
     cursor: usize,
     has_save: bool,
     address: String,
     preview: Option<(Texture2D, Map)>,
-    preview_for: Option<(MapKind, u64)>,
+    preview_for: Option<(MapKind, u64, bool)>,
 }
 
 fn random_seed() -> u64 {
@@ -95,6 +101,7 @@ impl MenuScreen {
             setup,
             message: None,
             busy: None,
+            can_begin: false,
             page: Page::Main,
             cursor: 0,
             has_save,
@@ -120,7 +127,7 @@ impl MenuScreen {
 
     fn rows(&self) -> &'static [Row] {
         match self.page {
-            Page::Single => &[Row::Map, Row::Opponent, Row::Seed],
+            Page::Single => &[Row::Map, Row::Enemies, Row::Opponent, Row::Seed],
             Page::Host => &[Row::Map, Row::Seed],
             _ => &[],
         }
@@ -160,11 +167,16 @@ impl MenuScreen {
             return v;
         }
         for (i, row) in self.rows().iter().enumerate() {
-            let y = o.y + 110.0 + i as f32 * 84.0;
+            let y = o.y + 90.0 + i as f32 * 76.0;
             match row {
                 Row::Map => {
                     for (k, kind) in MapKind::ALL.iter().enumerate() {
                         v.push((Rect::new(o.x + 130.0 + k as f32 * 108.0, y, 102.0, 38.0), Action::Map(k), kind.name().to_string()));
+                    }
+                }
+                Row::Enemies => {
+                    for k in 1..=3u8 {
+                        v.push((Rect::new(o.x + 130.0 + (k - 1) as f32 * 108.0, y, 102.0, 38.0), Action::Enemies(k), format!("{k}")));
                     }
                 }
                 Row::Opponent => {
@@ -194,6 +206,7 @@ impl MenuScreen {
             }
             Action::Map(i) => self.setup.map = MapKind::ALL[i],
             Action::Difficulty(i) => self.setup.difficulty = Difficulty::ALL[i],
+            Action::Enemies(k) => self.setup.opponents = k,
             Action::SeedDown => self.setup.seed = self.setup.seed.wrapping_sub(1),
             Action::SeedUp => self.setup.seed = self.setup.seed.wrapping_add(1),
             Action::SeedRandom => self.setup.seed = random_seed(),
@@ -216,7 +229,15 @@ impl MenuScreen {
     pub fn update(&mut self) -> Choice {
         if self.busy.is_some() {
             while get_char_pressed().is_some() {}
-            return if is_key_pressed(KeyCode::Escape) { Choice::Cancel } else { Choice::None };
+            let enter = is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::KpEnter);
+            return if is_key_pressed(KeyCode::Escape) {
+                self.can_begin = false;
+                Choice::Cancel
+            } else if enter && self.can_begin {
+                Choice::Begin
+            } else {
+                Choice::None
+            };
         }
         let m: Vec2 = mouse_position().into();
         if is_mouse_button_pressed(MouseButton::Left) {
@@ -262,6 +283,7 @@ impl MenuScreen {
                     let action = match rows[self.cursor] {
                         Row::Map => Action::Map(wrap(map, side, MapKind::ALL.len())),
                         Row::Opponent => Action::Difficulty(wrap(diff, side, Difficulty::ALL.len())),
+                        Row::Enemies => Action::Enemies(wrap(self.setup.opponents.clamp(1, 3) as usize - 1, side, 3) as u8 + 1),
                         Row::Seed if side > 0 => Action::SeedUp,
                         Row::Seed => Action::SeedDown,
                     };
@@ -301,7 +323,7 @@ impl MenuScreen {
 
         // Rows of options, each with one line saying what the current choice means.
         for (i, row) in self.rows().iter().enumerate() {
-            let y = o.y + 110.0 + i as f32 * 84.0;
+            let y = o.y + 90.0 + i as f32 * 76.0;
             let focus = self.cursor == i;
             let (label, note) = match row {
                 Row::Map => (
@@ -313,8 +335,12 @@ impl MenuScreen {
                         MapKind::Islands => "No way across without Landing Barges.",
                     },
                 ),
+                Row::Enemies => (
+                    "Enemies",
+                    if self.setup.opponents > 1 { "Everyone fights everyone, from the four corners." } else { "" },
+                ),
                 Row::Opponent => (
-                    "Opponent",
+                    "Skill",
                     match self.setup.difficulty {
                         Difficulty::Easy => "Earns less and attacks late.",
                         Difficulty::Normal => "An even match.",
@@ -344,11 +370,15 @@ impl MenuScreen {
             draw_text(&format!("{}{}", self.address, blink), r.x + 12.0, r.y + 29.0, 22.0, TEXT);
             draw_text("The host sees this address after choosing Host game.", o.x, o.y + 226.0, 16.0, DIM);
         }
+        if self.page == Page::Host {
+            draw_text("Two to four players, everyone against everyone.", o.x, o.y + 270.0, 16.0, DIM);
+        }
 
         for (i, (r, a, label)) in self.layout().into_iter().enumerate() {
             let chosen = match a {
                 Action::Map(k) => MapKind::ALL[k] == self.setup.map,
                 Action::Difficulty(k) => Difficulty::ALL[k] == self.setup.difficulty,
+                Action::Enemies(k) => k == self.setup.opponents,
                 _ => false,
             };
             let main_focus = self.page == Page::Main && self.cursor == i;
@@ -367,9 +397,11 @@ impl MenuScreen {
 
         // Battlefield preview.
         if !self.rows().is_empty() {
-            let key = (self.setup.map, self.setup.seed);
+            // Network games and matches with several enemies use a four-cornered map.
+            let four_way = self.page == Page::Host || self.setup.opponents > 1;
+            let key = (self.setup.map, self.setup.seed, four_way);
             if self.preview_for != Some(key) {
-                let map = Map::generate_kind(self.setup.seed, self.setup.map);
+                let map = Map::generate_for(self.setup.seed, self.setup.map, four_way);
                 self.preview = Some((render::minimap_texture(&map), map));
                 self.preview_for = Some(key);
             }
@@ -383,13 +415,16 @@ impl MenuScreen {
                 let p = map.center(t) * scale;
                 draw_rectangle(r.x + p.x - 1.5, r.y + p.y - 1.5, 3.0, 3.0, Color::new(0.85, 0.9, 1.0, 0.9));
             }
-            for (team, &s) in map.starts.iter().enumerate() {
+            let seats = if self.page == Page::Host { 4 } else { self.setup.opponents.clamp(1, 3) as usize + 1 };
+            for (team, &s) in map.starts.iter().enumerate().take(seats) {
                 let p = map.center(s) * scale;
                 draw_circle(r.x + p.x, r.y + p.y, 7.0, TEAM_COLORS[team]);
                 draw_circle_lines(r.x + p.x, r.y + p.y, 7.0, 2.0, WHITE);
                 let label = match (self.page, team) {
-                    (Page::Host, 0) => "Host",
-                    (Page::Host, _) => "Guest",
+                    (Page::Host, 0) => "You",
+                    (Page::Host, 1) => "2nd",
+                    (Page::Host, 2) => "3rd",
+                    (Page::Host, _) => "4th",
                     (_, 0) => "You",
                     _ => "Enemy",
                 };
@@ -411,7 +446,8 @@ impl MenuScreen {
                 let (size, col) = if i == 0 { (24.0, TEXT) } else { (18.0, DIM) };
                 centred(line, r.y + 40.0 + i as f32 * 28.0, size, col);
             }
-            centred("Esc cancels", r.y + r.h - 16.0, 16.0, DIM);
+            let keys = if self.can_begin { "Enter starts the match     Esc cancels" } else { "Esc cancels" };
+            centred(keys, r.y + r.h - 16.0, 16.0, if self.can_begin { TEXT } else { DIM });
         }
     }
 }
