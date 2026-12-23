@@ -164,12 +164,12 @@ impl Audio {
             Sfx::ShotLaser => (0.26, 0.07),
         };
         let volume = if own_notice {
-            if ev.team != 0 {
+            if ev.team != crate::me() {
                 return;
             }
             base
         } else {
-            if w.fog_at(0, ev.pos) != 2 {
+            if w.fog_at(crate::me(), ev.pos) != 2 {
                 return;
             }
             let reach = 350.0 + 700.0 / view.zoom;

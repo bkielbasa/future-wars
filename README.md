@@ -4,6 +4,12 @@ A 2D top-down real-time strategy game with a flow economy, written in Rust with
 [macroquad](https://macroquad.rs). Build a base, raise an army, destroy the enemy
 Overseer and protect your own. Press F1 in the game for the controls.
 
+![A base on the Continent map](docs/screenshots/base.png)
+
+| | |
+|---|---|
+| ![An attack on a base beside the Channel](docs/screenshots/battle.png) | ![Setting up a network game](docs/screenshots/host.png) |
+
 ## Play
 
 Download the file for your system from the
@@ -17,17 +23,27 @@ Download the file for your system from the
 
 ## Playing over a network
 
-Two to four people can play, one on each computer, everyone against everyone.
-All of them need the same version of the game.
+Two to four people can play, one on each computer, against each other or together
+against computer players. All of them need the same version of the game.
 
-1. One player chooses **Host a network game**, picks a map and presses Host game.
+1. One player chooses **Host a network game**, picks a map, how many computer
+   players take part and the teams, and presses Host game.
    The game shows the address to give to the others, and how many have joined.
 2. The others choose **Join a network game**, type that address and connect.
 3. When everybody is in, the host presses Enter and the match starts.
-   The host plays blue; the others are red, purple and yellow in the order they joined.
+   The host plays blue; the others are red, purple and yellow in the order they joined,
+   and computer players take the colours after them.
+
+The host chooses the teams:
+
+- **Free for all**: everyone against everyone.
+- **Vs computers**: all the people on one team against all the computer players.
+- **Two teams**: the left of the map (blue and purple) against the right (red and yellow).
+
+Team-mates cannot hurt each other, see what each other see, and win together.
 
 A player whose Overseer is destroyed is out and can keep watching; so is a player
-who leaves. The last side standing wins. If the host leaves, the match ends.
+who leaves. The last team standing wins. If the host leaves, the match ends.
 
 On a home network this works as it is. Over the internet the host has to forward
 TCP port 7777 on their router to their computer and give the others their public

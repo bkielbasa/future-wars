@@ -196,6 +196,8 @@ pub struct TeamState {
     pub bonus: f32,
     /// Still in the match: its Overseer lives.
     pub alive: bool,
+    /// Team number: sides with the same number fight together and share what they see.
+    pub ally: u8,
 }
 
 /// Read-only copy of an entity taken at the start of a step.
@@ -216,6 +218,8 @@ struct Snap {
     seen: [bool; MAX_TEAMS],
     radar: [bool; MAX_TEAMS],
     cargo: usize,
+    /// For each side: is this an enemy of it?
+    foe: [bool; MAX_TEAMS],
 }
 
 struct Ctx<'a> {
@@ -318,6 +322,7 @@ impl World {
             upgraded: false,
             bonus: 1.0,
             alive: true,
+            ally: 0,
         };
         let mut w = World {
             map,
@@ -326,7 +331,8 @@ impl World {
             projectiles: vec![],
             effects: vec![],
             beams: vec![],
-            teams: (0..players).map(|_| team()).collect(),
+            // Until set_alliances says otherwise, every side is its own team.
+            teams: (0..players).map(|t| TeamState { ally: t as u8, ..team() }).collect(),
             tick: 0,
             winner: None,
             wind: 0.5,
@@ -346,6 +352,25 @@ impl World {
         w.update_fog();
         w.update_visibility();
         w
+    }
+
+    /// True for a side and itself, and for two sides on the same team.
+    pub fn allied(&self, a: usize, b: usize) -> bool {
+        a == b || matches!((self.teams.get(a), self.teams.get(b)), (Some(x), Some(y)) if x.ally == y.ally)
+    }
+
+    /// Puts the sides into teams: one team number per side. Call before the match starts.
+    pub fn set_alliances(&mut self, ally: &[u8]) {
+        for (t, a) in self.teams.iter_mut().zip(ally) {
+            t.ally = *a;
+        }
+        self.update_fog();
+        self.update_visibility();
+    }
+
+    /// The match is over and this side's team has won it (even if the side itself fell).
+    pub fn won(&self, team: usize) -> bool {
+        self.winner.is_some_and(|w| self.allied(w, team))
     }
 
     pub fn entity(&self, id: u32) -> Option<&Entity> {
@@ -496,6 +521,7 @@ impl World {
             && self.teams.iter().all(|t| t.fog.len() == tiles)
             && self.entities.iter().all(on_a_team)
             && (2..=MAX_TEAMS).contains(&n)
+            && self.teams.iter().all(|t| (t.ally as usize) < MAX_TEAMS)
             && self.wrecks.iter().all(|x| x.team < n)
             && self.projectiles.iter().all(|x| x.team < n)
             && self.beams.iter().all(|x| x.team < n)
@@ -636,6 +662,7 @@ impl World {
                 seen: e.seen,
                 radar: e.radar,
                 cargo: e.cargo.len(),
+                foe: std::array::from_fn(|t| !self.allied(e.team, t)),
             })
             .collect();
         let index: HashMap<u32, usize> = snaps.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
@@ -694,7 +721,7 @@ impl World {
     }
 
     fn valid_target(team: usize, s: &Snap) -> bool {
-        s.team != team && s.alive && (s.seen[team] || s.radar[team])
+        s.foe[team] && s.alive && (s.seen[team] || s.radar[team])
     }
 
     fn update_entity(&mut self, e: &mut Entity, ctx: &Ctx) {
@@ -1154,7 +1181,7 @@ impl World {
             Shot::Bullet => {
                 p.pos += p.vel * DT;
                 for s in ctx.snaps {
-                    if s.team != p.team && s.alive && s.air == p.air && p.pos.distance(s.pos) < s.radius {
+                    if s.foe[p.team] && s.alive && s.air == p.air && p.pos.distance(s.pos) < s.radius {
                         self.events.push(Event::Damage { target: s.id, amount: p.damage });
                         self.fx(p.pos, Fx::Spark, 0.15, 4.0);
                         self.sound(Sfx::Hit, p.pos, p.team);
@@ -1185,7 +1212,7 @@ impl World {
                 let hit = ctx
                     .snaps
                     .iter()
-                    .any(|s| s.team != p.team && s.alive && s.air == p.air && p.pos.distance(s.pos) < s.radius + 2.0);
+                    .any(|s| s.foe[p.team] && s.alive && s.air == p.air && p.pos.distance(s.pos) < s.radius + 2.0);
                 if hit || p.life <= 0.0 {
                     self.explode(p.pos, p.team, p.damage, p.splash, p.air, ctx);
                     return false;
@@ -1207,7 +1234,8 @@ impl World {
             s.timer > 0.0
         });
         for (pos, team) in landed {
-            for e in self.entities.iter().filter(|e| e.team != team) {
+            let foe: [bool; MAX_TEAMS] = std::array::from_fn(|t| !self.allied(t, team));
+            for e in self.entities.iter().filter(|e| foe[e.team]) {
                 let d = (pos.distance(e.pos) - e.kind.def().radius).max(0.0);
                 if d <= LANCE_RADIUS {
                     self.events.push(Event::Damage { target: e.id, amount: LANCE_DAMAGE * (1.0 - 0.5 * d / LANCE_RADIUS) });
@@ -1222,7 +1250,7 @@ impl World {
 
     fn explode(&mut self, pos: Vec2, team: usize, damage: f32, splash: f32, air: bool, ctx: &Ctx) {
         for s in ctx.snaps {
-            if s.team == team || !s.alive || s.air != air {
+            if !s.foe[team] || !s.alive || s.air != air {
                 continue;
             }
             let d = (pos.distance(s.pos) - s.radius).max(0.0);
@@ -1411,9 +1439,12 @@ impl World {
         for e in self.entities.iter_mut().filter(|e| e.team == team) {
             e.hp = 0.0;
         }
-        let mut alive = (0..self.teams.len()).filter(|t| self.teams[*t].alive);
-        if let (Some(last), None) = (alive.next(), alive.next()) {
-            self.winner = Some(last);
+        // Over once everyone still standing is on the same team.
+        let alive: Vec<usize> = (0..self.teams.len()).filter(|t| self.teams[*t].alive).collect();
+        if let Some(&first) = alive.first() {
+            if alive.iter().all(|t| self.allied(*t, first)) {
+                self.winner = Some(first);
+            }
         }
     }
 
@@ -1489,6 +1520,28 @@ impl World {
                         ts.fog[(y * w + x) as usize] = 2;
                     }
                 }
+            }
+        }
+        self.share_fog();
+    }
+
+    /// Team-mates see what each other see (and remember what each other explored).
+    fn share_fog(&mut self) {
+        for a in 0..self.teams.len() {
+            for b in a + 1..self.teams.len() {
+                if self.teams[a].ally != self.teams[b].ally {
+                    continue;
+                }
+                let (head, tail) = self.teams.split_at_mut(b);
+                let (ta, tb) = (&mut head[a], &mut tail[0]);
+                for (x, y) in ta.fog.iter_mut().zip(tb.fog.iter_mut()) {
+                    let m = (*x).max(*y);
+                    *x = m;
+                    *y = m;
+                }
+                let both: Vec<(Vec2, f32)> = ta.radars.iter().chain(tb.radars.iter()).copied().collect();
+                ta.radars = both.clone();
+                tb.radars = both;
             }
         }
     }

@@ -8,6 +8,8 @@
 //! few seconds each guest sends the host a fingerprint of its world; if it
 //! ever differs from the host's, the host sends that guest its whole world.
 //! A player who leaves is defeated on the same turn on every computer.
+//! Computer players run on every computer alike and travel with the world.
+use crate::ai::Ai;
 use crate::defs::MAX_TEAMS;
 use crate::world::{Command, World};
 use bincode::Options;
@@ -26,7 +28,7 @@ const DELAY: u64 = 2;
 /// Turns between fingerprint comparisons.
 const CHECK_EVERY: u64 = 30;
 /// Bump when messages change shape.
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 const MAX_FRAME: usize = 32 << 20;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -34,8 +36,8 @@ enum Msg {
     Hello { protocol: u32, version: String },
     /// Host to a waiting guest: how many players are in the lobby now.
     Lobby { players: u8 },
-    /// Host to guest: the battlefield, and which side the guest plays.
-    Start { world: Vec<u8>, team: u8 },
+    /// Host to guest: the battlefield, the computer players, and which side the guest plays.
+    Start { world: Vec<u8>, ais: Vec<u8>, team: u8 },
     Refuse(String),
     /// A side's commands for one turn. Guests' "team" is ignored by the host,
     /// which knows who is on the other end of each connection.
@@ -43,7 +45,7 @@ enum Msg {
     /// Host to guests: this side has left and is defeated at the start of "turn".
     Gone { team: u8, turn: u64 },
     Check { turn: u64, epoch: u32, fingerprint: u64 },
-    Sync { world: Vec<u8> },
+    Sync { world: Vec<u8>, ais: Vec<u8> },
     Bye,
 }
 
@@ -58,6 +60,20 @@ fn pack_world(w: &World) -> Vec<u8> {
 fn unpack_world(bytes: &[u8]) -> Result<World, String> {
     let w: World = codec().deserialize(bytes).map_err(|_| "The battlefield arrived damaged.".to_string())?;
     if w.sane() { Ok(w) } else { Err("The battlefield arrived damaged.".to_string()) }
+}
+
+fn pack_ais(ais: &[Ai]) -> Vec<u8> {
+    codec().serialize(ais).unwrap_or_default()
+}
+
+/// The computer players that came with "world"; each must play one of its sides.
+fn unpack_ais(bytes: &[u8], world: &World) -> Result<Vec<Ai>, String> {
+    let ais: Vec<Ai> = codec().deserialize(bytes).map_err(|_| "The battlefield arrived damaged.".to_string())?;
+    if ais.len() < MAX_TEAMS && ais.iter().all(|a| a.team < world.teams.len()) {
+        Ok(ais)
+    } else {
+        Err("The battlefield arrived damaged.".to_string())
+    }
 }
 
 /// A connection that sends and receives whole messages without ever blocking.
@@ -157,6 +173,8 @@ pub struct Hosting {
     strangers: Vec<Link>,
     guests: Vec<Link>,
     pub port: u16,
+    /// How many people fit, the host included (fewer than four when computers play).
+    pub room: usize,
 }
 
 impl Hosting {
@@ -164,7 +182,7 @@ impl Hosting {
         let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("Cannot listen on port {port}: {e}"))?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
-        Ok(Hosting { listener, strangers: vec![], guests: vec![], port })
+        Ok(Hosting { listener, strangers: vec![], guests: vec![], port, room: MAX_TEAMS })
     }
 
     /// Everyone in the lobby, the host included.
@@ -193,7 +211,7 @@ impl Hosting {
                     let mut link = self.strangers.remove(i);
                     match &msgs[0] {
                         // (Refusals wait for the hello, so that it is read before we hang up.)
-                        Msg::Hello { .. } if self.guests.len() + 1 >= MAX_TEAMS => {
+                        Msg::Hello { .. } if self.guests.len() + 1 >= self.room.min(MAX_TEAMS) => {
                             link.send(&Msg::Refuse("That game is full.".to_string()));
                             let _ = link.flush();
                         }
@@ -223,18 +241,19 @@ impl Hosting {
         }
     }
 
-    /// Starts the match with everyone now in the lobby. "world" must have been
-    /// made for exactly players() sides; each guest gets a copy and a side.
-    pub fn start(self, world: &World) -> Session {
+    /// Starts the match with everyone now in the lobby. The people play sides
+    /// 0..players() of "world"; "ais" play the rest. Each guest gets a copy.
+    pub fn start(self, world: &World, ais: Vec<Ai>) -> Session {
         let bytes = pack_world(world);
+        let ai_bytes = pack_ais(&ais);
         let mut peers = vec![];
         for (i, mut link) in self.guests.into_iter().enumerate() {
             let team = i + 1;
-            link.send(&Msg::Start { world: bytes.clone(), team: team as u8 });
+            link.send(&Msg::Start { world: bytes.clone(), ais: ai_bytes.clone(), team: team as u8 });
             let _ = link.flush();
             peers.push(Peer { team, link, epoch: 0, needs_sync: false, checks: BTreeMap::new() });
         }
-        Session::new(0, world.teams.len(), peers)
+        Session::new(0, world.teams.len(), peers, ais)
     }
 }
 
@@ -295,15 +314,16 @@ impl Joining {
         for msg in msgs {
             match msg {
                 Msg::Lobby { players } => self.players = players as usize,
-                Msg::Start { world, team } => {
+                Msg::Start { world, ais, team } => {
                     let world = unpack_world(&world)?;
+                    let ais = unpack_ais(&ais, &world)?;
                     let team = team as usize;
                     if team == 0 || team >= world.teams.len() {
                         return Err("The host answered with something unexpected.".to_string());
                     }
                     let link = self.link.take().ok_or("Could not connect.")?;
                     let host = Peer { team: 0, link, epoch: 0, needs_sync: false, checks: BTreeMap::new() };
-                    let session = Session::new(team, world.teams.len(), vec![host]);
+                    let session = Session::new(team, world.teams.len(), vec![host], ais);
                     return Ok(Joined::Ready(Box::new((session, world))));
                 }
                 Msg::Refuse(why) => return Err(why),
@@ -349,10 +369,12 @@ pub struct Session {
     pub waiting: bool,
     /// Sides that have just left, for the client to announce.
     pub left: Vec<usize>,
+    /// The computer players. Every computer runs them, step for step alike.
+    pub ais: Vec<Ai>,
 }
 
 impl Session {
-    fn new(team: usize, players: usize, peers: Vec<Peer>) -> Session {
+    fn new(team: usize, players: usize, peers: Vec<Peer>, ais: Vec<Ai>) -> Session {
         // Nobody can have given a command for the first DELAY turns.
         let empty: BTreeMap<u64, Vec<Command>> = (0..DELAY).map(|t| (t, vec![])).collect();
         Session {
@@ -368,11 +390,24 @@ impl Session {
             closed: None,
             waiting: false,
             left: vec![],
+            ais,
         }
     }
 
     pub fn is_host(&self) -> bool {
         self.team == 0
+    }
+
+    fn is_computer(&self, team: usize) -> bool {
+        self.ais.iter().any(|a| a.team == team)
+    }
+
+    /// One simulation step: the computer players think, then the world moves.
+    fn advance(&mut self, world: &mut World) {
+        for ai in self.ais.iter_mut() {
+            ai.update(world);
+        }
+        world.step();
     }
 
     /// Hands in a command; everyone carries it out a couple of turns from now.
@@ -387,7 +422,7 @@ impl Session {
     pub fn lead(&self, world: &World) -> u64 {
         let turn = world.tick / TURN_TICKS;
         (0..self.players)
-            .filter(|t| *t != self.team && self.gone[*t].is_none())
+            .filter(|t| *t != self.team && self.gone[*t].is_none() && !self.is_computer(*t))
             .map(|t| self.turns[t].keys().next_back().map_or(0, |last| last.saturating_sub(turn)))
             .min()
             .unwrap_or(0)
@@ -467,9 +502,10 @@ impl Session {
                             self.gone[team as usize] = Some(turn);
                             self.left.push(team as usize);
                         }
-                        Msg::Sync { world: bytes } => match unpack_world(&bytes) {
-                            Ok(w) if w.teams.len() == self.players => {
+                        Msg::Sync { world: bytes, ais } => match unpack_world(&bytes).and_then(|w| Ok((unpack_ais(&ais, &w)?, w))) {
+                            Ok((ais, w)) if w.teams.len() == self.players => {
                                 *world = w;
+                                self.ais = ais;
                                 self.resyncs += 1;
                                 self.peers[i].epoch += 1;
                             }
@@ -499,7 +535,7 @@ impl Session {
         }
         if world.winner.is_some() {
             // The match is decided; only explosions are still playing out.
-            world.step();
+            self.advance(world);
             return true;
         }
         if world.tick % TURN_TICKS == 0 {
@@ -511,7 +547,8 @@ impl Session {
                 self.turns[me].insert(turn + DELAY, cmds);
                 self.next_to_send = turn + DELAY + 1;
             }
-            let ready = (0..self.players).all(|t| self.turns[t].contains_key(&turn) || self.gone[t].is_some_and(|g| turn >= g));
+            let ready = (0..self.players)
+                .all(|t| self.turns[t].contains_key(&turn) || self.gone[t].is_some_and(|g| turn >= g) || self.is_computer(t));
             if !ready {
                 self.waiting = true;
                 return false;
@@ -524,7 +561,8 @@ impl Session {
                     p.epoch += 1;
                     p.checks.clear();
                     self.resyncs += 1;
-                    p.link.send(&Msg::Sync { world: bytes.get_or_insert_with(|| pack_world(world)).clone() });
+                    let (world, ais) = bytes.get_or_insert_with(|| (pack_world(world), pack_ais(&self.ais))).clone();
+                    p.link.send(&Msg::Sync { world, ais });
                 }
             }
             if turn % CHECK_EVERY == 0 {
@@ -564,7 +602,7 @@ impl Session {
             }
         }
         self.waiting = false;
-        world.step();
+        self.advance(world);
         true
     }
 

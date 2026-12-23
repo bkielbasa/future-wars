@@ -143,17 +143,17 @@ impl Ai {
         }
         let team = self.team;
         let easy = self.difficulty == Difficulty::Easy;
-        w.teams[team].bonus = self.difficulty.income();
         if team >= w.teams.len() || !w.teams[team].alive {
             return;
         }
+        w.teams[team].bonus = self.difficulty.income();
         let base = w.map.center(w.map.starts[team]);
         // With several enemies, the campaign goes round the map: each side
-        // marches on the next one clockwise that still stands, so that nobody
+        // marches on the next enemy clockwise that still stands, so that nobody
         // is everybody's first target. (Anyone who comes near is fought anyway.)
         const CLOCKWISE: [usize; 4] = [2, 3, 1, 0];
         let mut foe = CLOCKWISE[team % 4];
-        while foe != team && (foe >= w.teams.len() || !w.teams[foe].alive) {
+        while foe != team && (foe >= w.teams.len() || !w.teams[foe].alive || w.allied(foe, team)) {
             foe = CLOCKWISE[foe];
         }
         if foe == team {
@@ -188,6 +188,9 @@ impl Ai {
         let mut idle_ships: Vec<u32> = vec![];
         for e in &w.entities {
             if e.team != team {
+                if w.allied(e.team, team) {
+                    continue;
+                }
                 foes.push((e.id, e.pos, e.seen[team] || e.radar[team], region_at(&regions, e.pos)));
                 // On Easy it only knows of buildings on ground it has explored.
                 if e.kind.is_structure() && (!easy || w.fog_at(team, e.pos) >= 1) {

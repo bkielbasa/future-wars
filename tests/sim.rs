@@ -1,5 +1,5 @@
 use future_wars::ai::{find_site, find_water_site, Ai, Difficulty};
-use future_wars::defs::{Domain, Kind, LANCE_CHARGE_SECS, LANCE_DELAY, TRANSPORT_CAPACITY};
+use future_wars::defs::{Domain, Kind, Teams, LANCE_CHARGE_SECS, LANCE_DELAY, TRANSPORT_CAPACITY};
 use future_wars::map::{Map, MapKind, Terrain};
 use macroquad::math::vec2;
 use future_wars::world::{Order, Sfx, World, DT};
@@ -623,4 +623,77 @@ fn three_computers_fight_it_out() {
     }
     let alive: Vec<bool> = w.teams.iter().map(|t| t.alive).collect();
     assert!(w.winner.is_some_and(|t| t != 0), "after {:.0} min: alive {alive:?}, first out at {first_out:?}", w.tick as f32 * DT / 60.0);
+}
+
+#[test]
+fn teams_are_dealt_out_as_asked() {
+    assert_eq!(Teams::FreeForAll.alliances(2, 2), vec![0, 1, 2, 3]);
+    assert_eq!(Teams::Coop.alliances(2, 2), vec![0, 0, 1, 1]);
+    assert_eq!(Teams::Coop.alliances(1, 3), vec![0, 1, 1, 1]);
+    assert_eq!(Teams::Pairs.alliances(4, 0), vec![0, 1, 0, 1]);
+    assert_eq!(Teams::Pairs.alliances(2, 1), vec![0, 1, 0]);
+    // Nobody to fight: everyone for themselves instead.
+    assert_eq!(Teams::Coop.alliances(3, 0), vec![0, 1, 2]);
+}
+
+#[test]
+fn allies_spare_each_other_share_sight_and_win_together() {
+    let mut w = World::with_players(5, MapKind::Continent, 4, true);
+    w.set_alliances(&[0, 0, 1, 1]);
+    assert!(w.allied(0, 1) && w.allied(2, 3) && !w.allied(0, 2) && !w.allied(1, 2));
+
+    // Blue sees what red sees, but not what purple sees.
+    let red_base = w.commander(1).unwrap().pos;
+    let purple_base = w.commander(2).unwrap().pos;
+    assert_eq!(w.fog_at(0, red_base), 2);
+    assert_eq!(w.fog_at(0, purple_base), 0);
+    assert!(w.commander(1).unwrap().seen[0] && !w.commander(2).unwrap().seen[0]);
+
+    // A blue tank parked beside the red Overseer is left alone, and rockets
+    // fired past it at an enemy do not hurt it.
+    let friend = w.spawn(Kind::LightTank, 0, red_base + vec2(60.0, 0.0));
+    let rocket = w.spawn(Kind::Rocket, 1, red_base + vec2(-40.0, 0.0));
+    let enemy = w.spawn(Kind::Builder, 2, red_base + vec2(95.0, 0.0));
+    w.execute(2, &future_wars::world::Command::Stop { ids: vec![enemy] });
+    run(&mut w, 25.0);
+    assert!(w.entity(enemy).is_none(), "the purple builder was destroyed");
+    assert!(w.entity(rocket).is_some());
+    let tank = w.entity(friend).expect("the blue tank is alive");
+    assert_eq!(tank.hp, Kind::LightTank.def().hp, "and unharmed");
+
+    // An order to attack a team-mate is not carried out either.
+    let red = w.commander(1).unwrap().id;
+    let hp = w.commander(1).unwrap().hp;
+    w.execute(0, &future_wars::world::Command::Order { ids: vec![friend], order: Order::Attack(red), queue: false });
+    run(&mut w, 8.0);
+    assert_eq!(w.commander(1).unwrap().hp, hp);
+
+    // Blue falls; red fights on and wins it for both.
+    w.defeat(0);
+    assert_eq!(w.winner, None);
+    w.defeat(2);
+    assert_eq!(w.winner, None, "yellow still stands");
+    w.defeat(3);
+    assert_eq!(w.winner, Some(1));
+    assert!(w.won(0) && w.won(1) && !w.won(2) && !w.won(3));
+}
+
+#[test]
+fn allied_computers_leave_each_other_alone_and_beat_the_rest() {
+    // Sides 1 and 3 (the right of the map) together; 0 sits idle, 2 plays alone.
+    let mut w = World::with_players(8, MapKind::Continent, 4, true);
+    w.set_alliances(&Teams::Pairs.alliances(1, 3));
+    let mut ais: Vec<Ai> = (1..4).map(|t| Ai::new(t, 8 + t as u64)).collect();
+    for _ in 0..(70.0 * 60.0 / DT) as u32 {
+        for ai in ais.iter_mut() {
+            ai.update(&mut w);
+        }
+        w.step();
+        if w.winner.is_some() {
+            break;
+        }
+    }
+    let alive: Vec<bool> = w.teams.iter().map(|t| t.alive).collect();
+    assert!(w.won(1) && w.won(3), "after {:.0} min: alive {alive:?}", w.tick as f32 * DT / 60.0);
+    assert!(alive[1] && alive[3], "team-mates never turned on each other: {alive:?}");
 }

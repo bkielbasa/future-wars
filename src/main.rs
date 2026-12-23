@@ -37,9 +37,13 @@ pub struct Setup {
     pub seed: u64,
     /// Computer opponents in a single-player match (1 to 3).
     pub opponents: u8,
+    /// Computer players in a network game being hosted (0 to 3).
+    pub computers: u8,
+    /// Who fights whom in a network game being hosted.
+    pub teams: Teams,
 }
 
-const SAVE_VERSION: u32 = 3;
+const SAVE_VERSION: u32 = 4;
 
 #[derive(serde::Serialize)]
 struct SaveRef<'a> {
@@ -272,7 +276,7 @@ impl App {
                 self.world.step();
             }
             self.heard.extend(self.world.sounds.iter().copied());
-            if let Some(s) = self.world.strikes.iter().find(|s| s.team != me() && s.timer > LANCE_DELAY - 1.5 * DT) {
+            if let Some(s) = self.world.strikes.iter().find(|s| !self.world.allied(s.team, me()) && s.timer > LANCE_DELAY - 1.5 * DT) {
                 self.attacked = Some((s.pos, true));
             } else if let (Some(a), None) = (self.world.alerts.iter().find(|a| a.0 == me()), self.attacked) {
                 self.attacked = Some((a.1, false));
@@ -283,7 +287,7 @@ impl App {
         let out = !self.world.teams[me()].alive;
         if (self.world.winner.is_some() || out) && !self.announced {
             self.announced = true;
-            self.cues.push(if self.world.winner == Some(me()) { Cue::Victory } else { Cue::Defeat });
+            self.cues.push(if self.world.won(me()) { Cue::Victory } else { Cue::Defeat });
             if out && self.world.winner.is_none() && self.net.is_some() {
                 self.say("Your Overseer is lost. You can keep watching");
             }
@@ -435,7 +439,7 @@ impl App {
             return;
         }
         self.cues.push(Cue::Order);
-        if let Some(id) = self.entity_at(wm, |e| e.team != me() && e.seen[me()]) {
+        if let Some(id) = self.entity_at(wm, |e| !self.world.allied(e.team, me()) && e.seen[me()]) {
             self.order(&sel, Order::Attack(id), queue);
             return;
         }
@@ -833,12 +837,15 @@ impl App {
         let beaten = self.net.is_none() && !self.world.teams[me()].alive;
         // Alone against computers there is nothing to watch once you are out.
         if let Some(winner) = self.world.winner.or(beaten.then_some(usize::MAX)) {
-            let (title, col) = if winner == me() {
+            let (title, col) = if self.world.won(me()) {
                 ("VICTORY", Color::new(0.4, 1.0, 0.5, 1.0))
             } else {
                 ("DEFEAT", Color::new(1.0, 0.4, 0.3, 1.0))
             };
+            let friends = (0..self.world.teams.len()).filter(|t| self.world.allied(*t, winner)).count();
             let line = match TEAM_NAMES.get(winner) {
+                Some(_) if friends > 1 && self.world.won(me()) => "Your team holds the field.".to_string(),
+                Some(_) if friends > 1 => "The enemy team holds the field.".to_string(),
                 Some(name) => format!("The {} holds the field.", name),
                 None => "Your Overseer is lost.".to_string(),
             };
@@ -847,7 +854,7 @@ impl App {
         } else if let Some(why) = self.net.as_ref().and_then(|s| s.closed.clone()) {
             hud::draw_center(&[("GAME OVER", 40.0, WHITE), (&why, 20.0, WHITE), ("F10 main menu", 18.0, GRAY)]);
         } else if self.net.as_ref().is_some_and(|s| s.waiting) && self.stalled > 0.7 {
-            hud::draw_center(&[("Waiting for the other player...", 22.0, WHITE)]);
+            hud::draw_center(&[("Waiting for the other players...", 22.0, WHITE)]);
         } else if self.show_help {
             hud::draw_center(&hud::help_lines());
         }
@@ -888,7 +895,23 @@ fn env_setup(seed: u64) -> Setup {
         _ => Difficulty::Normal,
     };
     let opponents = std::env::var("FUTURE_WARS_OPPONENTS").ok().and_then(|s| s.parse().ok()).unwrap_or(1u8).clamp(1, 3);
-    Setup { map, difficulty, seed, opponents }
+    let computers = std::env::var("FUTURE_WARS_COMPUTERS").ok().and_then(|s| s.parse().ok()).unwrap_or(0u8).min(3);
+    let teams = match std::env::var("FUTURE_WARS_TEAMS").as_deref() {
+        Ok("coop") => Teams::Coop,
+        Ok("pairs") => Teams::Pairs,
+        _ => Teams::FreeForAll,
+    };
+    Setup { map, difficulty, seed, opponents, computers, teams }
+}
+
+/// The first thing a network player is told: their colour and who is on their team.
+fn side_note(world: &World, team: usize) -> String {
+    let friends: Vec<&str> = (0..world.teams.len()).filter(|t| *t != team && world.allied(*t, team)).map(|t| TEAM_COLOUR_NAMES[t]).collect();
+    let mut note = format!("The match begins. You are the {} side", TEAM_COLOUR_NAMES[team]);
+    if !friends.is_empty() {
+        note += &format!(", allied with {}", friends.join(" and "));
+    }
+    note
 }
 
 async fn run() {
@@ -975,10 +998,17 @@ async fn run() {
                     Lobby::Host(hosting) => {
                         hosting.poll();
                         let n = hosting.players();
+                        let computers = screen.setup.computers.min(3) as usize;
+                        hosting.room = MAX_TEAMS - computers;
                         let here = net::local_address().unwrap_or_else(|| "this computer's address".to_string());
-                        screen.can_begin = n >= 2;
+                        screen.can_begin = n + computers >= 2;
+                        let with = match computers {
+                            0 => String::new(),
+                            1 => "   (plus 1 computer)".to_string(),
+                            k => format!("   (plus {k} computers)"),
+                        };
                         screen.busy = Some(vec![
-                            format!("Players in the lobby: {n} of {MAX_TEAMS}"),
+                            format!("Players in the lobby: {n} of {}{with}", hosting.room),
                             format!("On your network they join:  {here}"),
                             format!("Over the internet: forward TCP port {} to this computer", hosting.port),
                             "and give them your public address.".to_string(),
@@ -996,7 +1026,8 @@ async fn run() {
                             set_me(session.team);
                             let setup = Setup { map: world.map.kind, ..screen.setup };
                             let mut a = App::from_parts(setup, world, vec![]);
-                            a.say(&format!("The match begins. You are the {} side", TEAM_COLOUR_NAMES[session.team]));
+                            let note = side_note(&a.world, session.team);
+                            a.say(&note);
                             a.net = Some(session);
                             a.show_help = false;
                             screen.busy = None;
@@ -1044,17 +1075,24 @@ async fn run() {
                     },
                     menu::Choice::Begin => {
                         if let Lobby::Host(hosting) = std::mem::replace(&mut lobby, Lobby::Idle) {
-                            if hosting.players() < 2 {
+                            let humans = hosting.players();
+                            let computers = (screen.setup.computers as usize).min(MAX_TEAMS - humans);
+                            if humans + computers < 2 {
                                 lobby = Lobby::Host(hosting);
                             } else {
                                 // Network games always use a four-cornered map, whoever turns up.
-                                let world = World::with_players(screen.setup.seed, screen.setup.map, hosting.players(), true);
-                                let session = hosting.start(&world);
+                                // People take the first sides, computers the rest.
+                                let s = screen.setup;
+                                let mut world = World::with_players(s.seed, s.map, humans + computers, true);
+                                world.set_alliances(&s.teams.alliances(humans, computers));
+                                let ais = (humans..humans + computers).map(|t| Ai::with_difficulty(t, s.seed.wrapping_add(t as u64), s.difficulty)).collect();
+                                let session = hosting.start(&world, ais);
                                 set_me(0);
                                 let mut a = App::from_parts(screen.setup, world, vec![]);
                                 a.net = Some(session);
                                 a.show_help = false;
-                                a.say("The match begins. You are the blue side");
+                                let note = side_note(&a.world, 0);
+                                a.say(&note);
                                 screen.busy = None;
                                 audio.cue(Cue::Click);
                                 app = Some(a);

@@ -2,6 +2,7 @@
 use crate::render::{self, TEAM_COLORS};
 use crate::Setup;
 use future_wars::ai::Difficulty;
+use future_wars::defs::Teams;
 use future_wars::map::{Map, MapKind};
 use macroquad::prelude::*;
 
@@ -39,6 +40,8 @@ enum Page {
 enum Row {
     Map,
     Enemies,
+    Computers,
+    Teams,
     Opponent,
     Seed,
 }
@@ -49,6 +52,8 @@ enum Action {
     Map(usize),
     Difficulty(usize),
     Enemies(u8),
+    Computers(u8),
+    Teams(usize),
     SeedDown,
     SeedUp,
     SeedRandom,
@@ -128,9 +133,14 @@ impl MenuScreen {
     fn rows(&self) -> &'static [Row] {
         match self.page {
             Page::Single => &[Row::Map, Row::Enemies, Row::Opponent, Row::Seed],
-            Page::Host => &[Row::Map, Row::Seed],
+            Page::Host => &[Row::Map, Row::Computers, Row::Teams, Row::Opponent, Row::Seed],
             _ => &[],
         }
+    }
+
+    /// Distance from one row of options to the next.
+    fn pitch(&self) -> f32 {
+        if self.rows().len() > 4 { 64.0 } else { 76.0 }
     }
 
     fn main_items(&self) -> Vec<(&'static str, Action)> {
@@ -167,7 +177,7 @@ impl MenuScreen {
             return v;
         }
         for (i, row) in self.rows().iter().enumerate() {
-            let y = o.y + 90.0 + i as f32 * 76.0;
+            let y = o.y + 90.0 + i as f32 * self.pitch();
             match row {
                 Row::Map => {
                     for (k, kind) in MapKind::ALL.iter().enumerate() {
@@ -177,6 +187,16 @@ impl MenuScreen {
                 Row::Enemies => {
                     for k in 1..=3u8 {
                         v.push((Rect::new(o.x + 130.0 + (k - 1) as f32 * 108.0, y, 102.0, 38.0), Action::Enemies(k), format!("{k}")));
+                    }
+                }
+                Row::Computers => {
+                    for k in 0..=3u8 {
+                        v.push((Rect::new(o.x + 130.0 + k as f32 * 108.0, y, 102.0, 38.0), Action::Computers(k), format!("{k}")));
+                    }
+                }
+                Row::Teams => {
+                    for (k, t) in Teams::ALL.iter().enumerate() {
+                        v.push((Rect::new(o.x + 130.0 + k as f32 * 144.0, y, 138.0, 38.0), Action::Teams(k), t.name().to_string()));
                     }
                 }
                 Row::Opponent => {
@@ -207,6 +227,8 @@ impl MenuScreen {
             Action::Map(i) => self.setup.map = MapKind::ALL[i],
             Action::Difficulty(i) => self.setup.difficulty = Difficulty::ALL[i],
             Action::Enemies(k) => self.setup.opponents = k,
+            Action::Computers(k) => self.setup.computers = k,
+            Action::Teams(k) => self.setup.teams = Teams::ALL[k],
             Action::SeedDown => self.setup.seed = self.setup.seed.wrapping_sub(1),
             Action::SeedUp => self.setup.seed = self.setup.seed.wrapping_add(1),
             Action::SeedRandom => self.setup.seed = random_seed(),
@@ -284,6 +306,11 @@ impl MenuScreen {
                         Row::Map => Action::Map(wrap(map, side, MapKind::ALL.len())),
                         Row::Opponent => Action::Difficulty(wrap(diff, side, Difficulty::ALL.len())),
                         Row::Enemies => Action::Enemies(wrap(self.setup.opponents.clamp(1, 3) as usize - 1, side, 3) as u8 + 1),
+                        Row::Computers => Action::Computers(wrap(self.setup.computers.min(3) as usize, side, 4) as u8),
+                        Row::Teams => {
+                            let now = Teams::ALL.iter().position(|t| *t == self.setup.teams).unwrap_or(0);
+                            Action::Teams(wrap(now, side, Teams::ALL.len()))
+                        }
                         Row::Seed if side > 0 => Action::SeedUp,
                         Row::Seed => Action::SeedDown,
                     };
@@ -323,7 +350,7 @@ impl MenuScreen {
 
         // Rows of options, each with one line saying what the current choice means.
         for (i, row) in self.rows().iter().enumerate() {
-            let y = o.y + 90.0 + i as f32 * 76.0;
+            let y = o.y + 90.0 + i as f32 * self.pitch();
             let focus = self.cursor == i;
             let (label, note) = match row {
                 Row::Map => (
@@ -339,6 +366,25 @@ impl MenuScreen {
                     "Enemies",
                     if self.setup.opponents > 1 { "Everyone fights everyone, from the four corners." } else { "" },
                 ),
+                Row::Computers => (
+                    "Computers",
+                    match self.setup.computers {
+                        0 => "People only: up to three can join you.",
+                        1 => "One computer player; up to two people can join you.",
+                        2 => "Two computer players; one person can join you.",
+                        _ => "Three computer players: you against them, or alone with them.",
+                    },
+                ),
+                Row::Teams => (
+                    "Teams",
+                    match (self.setup.teams, self.setup.computers) {
+                        (Teams::FreeForAll, _) => "Everyone against everyone.",
+                        (Teams::Coop, 0) => "Needs a computer player; without one, everyone fights everyone.",
+                        (Teams::Coop, _) => "All the people together against the computers.",
+                        (Teams::Pairs, _) => "Left against right: blue and purple against red and yellow.",
+                    },
+                ),
+                Row::Opponent if self.page == Page::Host && self.setup.computers == 0 => ("Skill", "Of the computer players, if there are any."),
                 Row::Opponent => (
                     "Skill",
                     match self.setup.difficulty {
@@ -350,7 +396,7 @@ impl MenuScreen {
                 Row::Seed => ("Seed", ""),
             };
             draw_text(label, o.x, y + 26.0, 22.0, if focus { ACCENT } else { DIM });
-            draw_text(note, o.x + 130.0, y + 58.0, 16.0, DIM);
+            draw_text(note, o.x + 130.0, y + 55.0, 16.0, DIM);
             if *row == Row::Seed {
                 let seed = format!("{}", self.setup.seed);
                 let d = measure_text(&seed, None, 22, 1.0);
@@ -370,15 +416,14 @@ impl MenuScreen {
             draw_text(&format!("{}{}", self.address, blink), r.x + 12.0, r.y + 29.0, 22.0, TEXT);
             draw_text("The host sees this address after choosing Host game.", o.x, o.y + 226.0, 16.0, DIM);
         }
-        if self.page == Page::Host {
-            draw_text("Two to four players, everyone against everyone.", o.x, o.y + 270.0, 16.0, DIM);
-        }
 
         for (i, (r, a, label)) in self.layout().into_iter().enumerate() {
             let chosen = match a {
                 Action::Map(k) => MapKind::ALL[k] == self.setup.map,
                 Action::Difficulty(k) => Difficulty::ALL[k] == self.setup.difficulty,
                 Action::Enemies(k) => k == self.setup.opponents,
+                Action::Computers(k) => k == self.setup.computers,
+                Action::Teams(k) => Teams::ALL[k] == self.setup.teams,
                 _ => false,
             };
             let main_focus = self.page == Page::Main && self.cursor == i;

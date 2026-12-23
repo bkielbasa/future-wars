@@ -360,3 +360,40 @@ pub const MAX_TEAMS: usize = 4;
 pub const TEAM_NAMES: [&str; MAX_TEAMS] = ["Meridian Compact", "Ashen Legion", "Violet Accord", "Gilded Host"];
 /// What a player would call each side.
 pub const TEAM_COLOUR_NAMES: [&str; MAX_TEAMS] = ["blue", "red", "purple", "yellow"];
+
+/// Who fights whom in a match with several sides.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub enum Teams {
+    /// Everyone against everyone.
+    FreeForAll,
+    /// All the people on one team, all the computers on the other.
+    Coop,
+    /// Left side of the map against the right side.
+    Pairs,
+}
+
+impl Teams {
+    pub const ALL: [Teams; 3] = [Teams::FreeForAll, Teams::Coop, Teams::Pairs];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Teams::FreeForAll => "Free for all",
+            Teams::Coop => "Vs computers",
+            Teams::Pairs => "Two teams",
+        }
+    }
+
+    /// The team number of every side, people first (sides 0..humans), then
+    /// computers. If that would leave nobody to fight, everyone fights everyone.
+    pub fn alliances(self, humans: usize, computers: usize) -> Vec<u8> {
+        let n = humans + computers;
+        let v: Vec<u8> = match self {
+            Teams::FreeForAll => (0..n as u8).collect(),
+            Teams::Coop => (0..n).map(|t| (t >= humans) as u8).collect(),
+            // Sides 0 and 2 start on the left of the map, 1 and 3 on the right.
+            Teams::Pairs => (0..n).map(|t| (t % 2) as u8).collect(),
+        };
+        if v.iter().all(|a| *a == v[0]) { (0..n as u8).collect() } else { v }
+    }
+}

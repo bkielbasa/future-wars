@@ -1,5 +1,5 @@
-use future_wars::ai::find_site;
-use future_wars::defs::Kind;
+use future_wars::ai::{find_site, Ai};
+use future_wars::defs::{Kind, Teams};
 use future_wars::map::MapKind;
 use future_wars::net::{Hosting, Joined, Joining, Session, TURN_TICKS};
 use future_wars::rng::Rng;
@@ -13,7 +13,13 @@ type Side = (Session, World);
 /// Hosts on a free port, lets "guests" people join over the loopback
 /// interface, and starts the match. Side 0 is the host.
 fn connect(guests: usize, seed: u64, kind: MapKind) -> Vec<Side> {
+    connect_with(guests, 0, Teams::FreeForAll, seed, kind)
+}
+
+/// The same, with computer players on the sides after the people's.
+fn connect_with(guests: usize, computers: usize, teams: Teams, seed: u64, kind: MapKind) -> Vec<Side> {
     let mut hosting = Hosting::open(0).expect("a free port");
+    hosting.room = 4 - computers;
     let address = format!("127.0.0.1:{}", hosting.port);
     let mut joining: Vec<Joining> = vec![];
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -36,9 +42,12 @@ fn connect(guests: usize, seed: u64, kind: MapKind) -> Vec<Side> {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-    let world = World::with_players(seed, kind, guests + 1, true);
+    let humans = guests + 1;
+    let mut world = World::with_players(seed, kind, humans + computers, true);
+    world.set_alliances(&teams.alliances(humans, computers));
+    let ais = (humans..humans + computers).map(|t| Ai::new(t, seed + t as u64)).collect();
     let print = world.fingerprint();
-    let mut sides = vec![(hosting.start(&world), world)];
+    let mut sides = vec![(hosting.start(&world, ais), world)];
     for (i, j) in joining.iter_mut().enumerate() {
         loop {
             assert!(Instant::now() < deadline, "the match never started for guest {i}");
@@ -269,4 +278,76 @@ fn a_lost_host_a_full_lobby_and_a_wrong_address_are_reported() {
     let mut nowhere = Joining::start(&format!("127.0.0.1:{port}"));
     let why = wait(&mut None, &mut nowhere).unwrap_err();
     assert!(why.contains("Nobody is hosting"), "{why}");
+}
+
+#[test]
+fn two_people_ally_against_two_computers() {
+    let mut sides = connect_with(1, 2, Teams::Coop, 6, MapKind::Continent);
+    for (session, world) in &sides {
+        assert_eq!(world.teams.len(), 4);
+        assert!(world.allied(0, 1) && world.allied(2, 3) && !world.allied(0, 2) && !world.allied(1, 3));
+        assert_eq!(session.ais.iter().map(|a| a.team).collect::<Vec<_>>(), vec![2, 3]);
+    }
+    // Four minutes: long enough for the computers to build bases and send tanks.
+    let mut prints = vec![BTreeMap::new(); 2];
+    play(&mut sides, 7200, &mut prints, busy_players());
+    assert_same(&prints, 0, 2000);
+    assert!(sides.iter().all(|s| s.0.resyncs == 0), "the computers play alike on both machines");
+    let w = &sides[0].1;
+    for team in [2, 3] {
+        let built = w.entities.iter().filter(|e| e.team == team).count();
+        assert!(built > 8, "computer {team} has only {built} things");
+    }
+
+    // One machine goes wrong; the host's world and computer players put it right.
+    sides[1].1.teams[2].metal += 400.0;
+    let mut later = vec![BTreeMap::new(); 2];
+    play(&mut sides, 9000, &mut later, busy_players());
+    assert_eq!(sides[1].0.resyncs, 1);
+    assert_same(&later, 8400, 150);
+
+    // The guest leaves: the host fights on alone against both computers.
+    let guest = sides.remove(1);
+    drop(guest);
+    let mut alone = vec![BTreeMap::new()];
+    play(&mut sides, 9600, &mut alone, |_, _, _| {});
+    let (session, world) = &sides[0];
+    assert!(!world.teams[1].alive && world.winner.is_none());
+    assert_eq!(session.left, vec![1]);
+    assert_eq!(session.closed, None);
+}
+
+#[test]
+fn a_lobby_with_computers_has_fewer_seats() {
+    let mut hosting = Hosting::open(0).unwrap();
+    hosting.room = 2;
+    let address = format!("127.0.0.1:{}", hosting.port);
+    let mut first = Joining::start(&address);
+    let mut second = Joining::start(&address);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut inside, mut refused) = (0, 0);
+    let mut done = [false, false];
+    while inside + refused < 2 {
+        assert!(Instant::now() < deadline);
+        hosting.poll();
+        for (i, j) in [&mut first, &mut second].into_iter().enumerate() {
+            if done[i] {
+                continue;
+            }
+            match j.poll() {
+                Ok(Joined::Waiting(_)) => {
+                    inside += 1;
+                    done[i] = true;
+                }
+                Err(why) => {
+                    assert_eq!(why, "That game is full.");
+                    refused += 1;
+                    done[i] = true;
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!((inside, refused, hosting.players()), (1, 1, 2));
 }
