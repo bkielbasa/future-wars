@@ -1,0 +1,114 @@
+name: Release
+
+# Publishing a GitHub release builds the game for Linux, Windows and macOS and
+# attaches the three downloads to it. "Run workflow" on the Actions tab does a
+# trial build instead: the same files, kept as workflow artifacts.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  VERSION: ${{ github.event.release.tag_name || format('trial-{0}', github.run_number) }}
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # An older Ubuntu, so the binary also runs on older distributions.
+          - { name: Linux, os: ubuntu-22.04, id: linux-x86_64 }
+          - { name: Windows, os: windows-latest, id: windows-x86_64 }
+          - { name: macOS, os: macos-latest, id: macos-universal }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.name == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux libraries
+        if: matrix.name == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libx11-dev libxi-dev libgl1-mesa-dev
+
+      - name: Test
+        if: matrix.name == 'Linux'
+        run: cargo test --release --locked
+
+      - name: Build (Linux)
+        if: matrix.name == 'Linux'
+        run: |
+          cargo build --release --locked
+          dir="future-wars-$VERSION-${{ matrix.id }}"
+          mkdir "$dir"
+          cp target/release/future-wars README.md assets/CREDITS.md "$dir/"
+          tar czf "$dir.tar.gz" "$dir"
+
+      - name: Build (Windows)
+        if: matrix.name == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked
+          $dir = "future-wars-${env:VERSION}-${{ matrix.id }}"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item target/release/future-wars.exe, README.md, assets/CREDITS.md $dir
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+
+      - name: Build (macOS, Intel and Apple silicon in one app)
+        if: matrix.name == 'macOS'
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          app="Future Wars.app"
+          mkdir -p "$app/Contents/MacOS"
+          lipo -create -output "$app/Contents/MacOS/future-wars" \
+            target/aarch64-apple-darwin/release/future-wars \
+            target/x86_64-apple-darwin/release/future-wars
+          version="${VERSION#v}"
+          cat > "$app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Future Wars</string>
+            <key>CFBundleDisplayName</key><string>Future Wars</string>
+            <key>CFBundleIdentifier</key><string>io.github.${{ github.repository_owner }}.future-wars</string>
+            <key>CFBundleExecutable</key><string>future-wars</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>$version</string>
+            <key>CFBundleVersion</key><string>${{ github.run_number }}</string>
+            <key>LSMinimumSystemVersion</key><string>10.13</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          EOF
+          # Not a Developer ID signature, just the ad-hoc one Apple silicon insists on.
+          codesign --force --deep --sign - "$app"
+          ditto -c -k --keepParent "$app" "future-wars-$VERSION-${{ matrix.id }}.zip"
+
+      - name: Keep the download as a workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: future-wars-${{ env.VERSION }}-${{ matrix.id }}
+          path: |
+            future-wars-*.tar.gz
+            future-wars-*.zip
+          if-no-files-found: error
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$VERSION" future-wars-"$VERSION"-* --clobber
